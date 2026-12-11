@@ -1,0 +1,21 @@
+13Duke crash report
+exception=C0000005  address=6A6AA629  module_base=00560000  rva=6A14A629
+fault in function: ___tls_end__+0x69D72619
+code bytes (32 before .. 32 after the fault, fault byte marked <>):
+02 5B C3 8D 74 26 00 55 57 56 53 83 EC 4C 8B 2D F4 B3 6E 6A 8B 7C 24 60 8B 44 24 64 85 FF 74 1B <8B>95 04 01 00 00 85 D2 74 11 85 C0 74 19 89 44 24 08 89 7C 24 04 89 2C 24 FF D2 83 C4 4C 5B 5E 
+access violation: reading address 00000104
+eax=00000000 ebx=000001E0 ecx=01BE1178 edx=00001000 esi=01BE1130 edi=01BE1130 ebp=00000000 esp=0106FAA8
+state: randomseed=00000000 totalclock=0 recstat=0 reccnt=0 level=0 vol=0 screenpeek=0 myconnectindex=0 multimode=0
+pov player: pos=0,0,0 sect=0 extra=0 dead_flag=0 steroids=0
+stack words that point into the executable (possible return addresses, rva):
+  [esp+05C] rva=000A4AE1  __setgamemode+0x61
+  [esp+15C] rva=0008F256  _loadpics+0x336
+  [esp+170] rva=0008E2D7  _setgamemode+0x97
+  [esp+174] rva=003C3360  _kensmessage+0x0
+  [esp+18C] rva=000173E9  _fate_main+0x1F9
+  [esp+19C] rva=00220065  _xb1+0x1FC5
+  [esp+31C] rva=000ADDB0  ___do_global_dtors+0x0
+  [esp+354] rva=000011AC  ___tmainCRTStartup+0xEC
+  [esp+394] rva=00001060  ___mingw_SEH_signal_dispatcher+0x0
+  [esp+3A8] rva=000014F0  _mainCRTStartup+0x0
+  [esp+3AC] rva=000014F0  _mainCRTStartup+0x0

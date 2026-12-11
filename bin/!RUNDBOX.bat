@@ -1,0 +1,1 @@
+dosbox -c "MOUNT C . -freesize 1024" -c "C:" -freesize 1024 
