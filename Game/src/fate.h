@@ -28,6 +28,18 @@ typedef struct
     short sounds[8];
 } FateSeqDef;
 
+/* sprite templates used for debris (spawn_template_sprite.c) */
+#define FATE_NUMTEMPLATES 89
+typedef struct
+{
+    short cstat;
+    signed char shade;
+    unsigned char pal, clipdist, xrepeat, yrepeat;
+    signed char xoffset, yoffset;
+    short picnum, ang, xvel, yvel, zvel, statnum, lotag, hitag, extra;
+} FateSpriteTemplate;
+extern const FateSpriteTemplate fate_templates[FATE_NUMTEMPLATES];
+
 extern FateSeqDef fate_seqdef[FATE_MAXSEQ];
 void fate_init_sequences(void);       /* fate_seq.c (generated) */
 

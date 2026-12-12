@@ -379,6 +379,65 @@ static void fate_append_event(short s, unsigned short encoded)
 /* ------------------------------------------------------------------------ */
 /*  Object sequences  -- start_sequence.c (0x11fdd), advance_sequences.c     */
 /* ------------------------------------------------------------------------ */
+/* Build's movesprite() (FATE.EXE 0x339b9, move_sprite.asm): moves a sprite
+ * through the world with collision.  13Duke's engine does not export it. */
+static long fate_movesprite(short n, long dx, long dy, long dz,
+                            long ceildist, long flordist)
+{
+    spritetype *sp = &sprite[n];
+    long daz, zoffs, retval, ceilz, ceilhit, florz, florhit;
+    short dasect, cst;
+    int walldist;
+
+    if (sp->statnum >= MAXSTATUS) return -1;
+    zoffs = (sp->cstat & 128) ? 0 : -((tilesizy[sp->picnum] * sp->yrepeat) << 1);
+    dasect = sp->sectnum;
+    daz = sp->z + zoffs;
+    walldist = sp->clipdist << 2;
+    {
+        long x = sp->x, y = sp->y;
+        retval = clipmove(&x, &y, &daz, &dasect, dx, dy, walldist, ceildist, flordist, FATE_CLIP);
+        sp->x = x; sp->y = y;
+    }
+    if (dasect < 0) retval = -1;
+    if (dasect != sp->sectnum && dasect >= 0) changespritesect(n, dasect);
+
+    cst = sp->cstat;
+    sp->cstat &= ~1;                    /* do not collide with itself */
+    getzrange(sp->x, sp->y, sp->z - 1, sp->sectnum, &ceilz, &ceilhit,
+              &florz, &florhit, walldist, FATE_CLIP);
+    sp->cstat = cst;
+
+    daz = sp->z + zoffs + dz;
+    if (daz <= ceilz || daz > florz)
+        return retval ? retval : 16384 + dasect;
+    sp->z = daz - zoffs;
+    return retval;
+}
+
+/* spawn_template_sprite.c: insertsprite + copy of the template fields.
+ * The original does not check for a full sprite list; neither does the
+ * original's caller, but this returns -1 so the port cannot index -1. */
+static short fate_spawn_template(short type, long x, long y, long z, short sect)
+{
+    const FateSpriteTemplate *t;
+    short n;
+    if (type < 0 || type >= FATE_NUMTEMPLATES) return -1;
+    t = &fate_templates[type];
+    n = insertsprite(sect, t->statnum);
+    if (n < 0) return -1;
+    sprite[n].x = x; sprite[n].y = y; sprite[n].z = z;
+    sprite[n].cstat = t->cstat;   sprite[n].shade = t->shade;
+    sprite[n].pal = t->pal;       sprite[n].clipdist = t->clipdist;
+    sprite[n].xrepeat = t->xrepeat; sprite[n].yrepeat = t->yrepeat;
+    sprite[n].xoffset = t->xoffset; sprite[n].yoffset = t->yoffset;
+    sprite[n].picnum = t->picnum; sprite[n].ang = t->ang;
+    sprite[n].xvel = t->xvel; sprite[n].yvel = t->yvel; sprite[n].zvel = t->zvel;
+    sprite[n].owner = -1;
+    sprite[n].lotag = t->lotag; sprite[n].hitag = t->hitag; sprite[n].extra = t->extra;
+    return n;
+}
+
 static void fate_start_sequence(short s)
 {
     short seq, i, type, sect, xsign, ysign, speed, spread;
@@ -417,24 +476,51 @@ static void fate_start_sequence(short s)
         }
     }
 
-    /* debris: 12 pieces of {type, spread, speed, flag}.  Piece templates
-     * (sprite_templates[], spawn_template_sprite.c) are not recovered yet, so
-     * pieces are not spawned.  The random numbers are still consumed in the
-     * original order so the rand() stream stays aligned.  [STUB] */
-    for (i = 0; i < 12; i++)
+    /* debris: up to 12 pieces of {template type, spread, speed, flag}
+     * (start_sequence.c).  Speed 0 drops the piece at the floor; otherwise it
+     * is scattered by a random offset, thrown with random velocities and
+     * queued as a moving sprite.  The rand() calls keep the original order. */
+    for (i = 4; i <= 51; i += 4)
     {
-        type = fate_seqdef[seq].debris[i][0];
+        short spawned;
+        long px, py, pz;
+        type = fate_seqdef[seq].debris[(i - 4) / 4][0];
         if (!type) return;
         xsign = (fate_rand() & 1) ? -1 : 1;
         ysign = (fate_rand() & 1) ? -1 : 1;
         sect = sp->sectnum;
-        speed  = fate_seqdef[seq].debris[i][2];
-        spread = fate_seqdef[seq].debris[i][1];
-        (void)xsign; (void)ysign; (void)sect; (void)spread;
-        if (speed)
+        speed  = fate_seqdef[seq].debris[(i - 4) / 4][2];
+        spread = fate_seqdef[seq].debris[(i - 4) / 4][1];
+        spawned = fate_spawn_template(type, sp->x, sp->y, sp->z, sect);
+        if (!speed)
         {
-            (void)fate_rand(); (void)fate_rand();        /* x,y offsets   */
-            (void)fate_rand(); (void)fate_rand(); (void)fate_rand(); /* vel */
+            if (spawned >= 0)
+            {
+                long height = (sprite[spawned].cstat & 128)
+                    ? (long)tilesizy[sprite[spawned].picnum] * sprite[spawned].yrepeat * 2 : 0;
+                sprite[spawned].z = sector[sect].floorz - height;
+            }
+        }
+        else
+        {
+            px = (((long)(fate_rand() & 32767)) * xsign * spread) << 6;
+            py = (((long)(fate_rand() & 32767)) * ysign * spread) << 6;
+            pz = 0;
+            if (spawned >= 0) fate_movesprite(spawned, px, py, pz, 1024, 1024);
+            {
+                long vx = (long)(fate_rand() & 255) * xsign * speed;
+                long vy = (long)(fate_rand() & 255) * ysign * speed;
+                long vz = -(long)(fate_rand() & 511) * speed;
+                if (spawned >= 0)
+                {
+                    sprite[spawned].xvel = (short)vx;
+                    sprite[spawned].yvel = (short)vy;
+                    sprite[spawned].zvel = (short)vz;
+                    if (fate_seqdef[seq].debris[(i - 4) / 4][3] == 1)
+                        sprite[spawned].extra |= 0x8000;
+                    fate_add_listed(spawned);
+                }
+            }
         }
     }
 }
@@ -1191,42 +1277,44 @@ static void fate_init_board_sprites(void)
 /* ------------------------------------------------------------------------ */
 static int f_overlay = 0;
 
-/* Original Fate menu glyph mapping from menu_glyph_tile.asm.  The original
- * renderer uses DOS-resident width/scale tables which are not yet represented
- * in this C port; tile widths are used here so the original ART glyphs, rather
- * than Duke's bitmap font, are displayed. */
+/* Menu text (draw_menu_text.asm, 0x386d3).  Values read from FATE.EXE's DS
+ * tables at 0x12de8 / 0x12df4 / 0x12e0c:
+ *     size            0        1        2
+ *     zoom         0x10000  0x10000  0x8000
+ *     advance          8       13       8
+ *     line spacing    10       16       8
+ * Every main-menu record has size 1.  Size 1 glyphs come from the character
+ * class table (DS 0x1f20): letters -> tile ch+0x7c4 (lower case maps to blank
+ * tiles, so menu text is upper case), digits -> ch+0x7c9, anything else (the
+ * space) draws nothing but still advances.  Glyphs are drawn with dastat 0x12:
+ * top-left anchored, ART hotspot offsets ignored, constant advance. */
+#define FATE_MENU_ADVANCE 13
+#define FATE_MENU_SPACING 16
+
 static short fate_menu_glyph(unsigned char ch)
 {
-    if (ch >= 'A' && ch <= 'Z') return (short)(ch + 0x816);
-    if (ch >= 'a' && ch <= 'z') return (short)(ch - 'a' + 'A' + 0x816);
-    if (ch >= 0x27 && ch <= 0x3e) return (short)(ch + 0x818);
-    if (ch == '[') return 0x871;
-    if (ch == '\\') return 0x872;
-    if (ch == ']') return 0x873;
-    if (ch >= 0x5b) return (short)(ch + 0x815);
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) return (short)(ch + 0x7c4);
+    if (ch >= '0' && ch <= '9') return (short)(ch + 0x7c9);
     return 0;
 }
 
 static void fate_draw_menu_text(int x, int y, const char *text, signed char shade)
 {
-    int i, width = 0;
-    const unsigned char *p = (const unsigned char *)text;
-    for (i = 0; p[i]; ++i)
+    int i;
+    for (i = 0; text[i]; ++i)
     {
-        short tile = fate_menu_glyph(p[i]);
-        width += tile ? (tilesizx[tile] > 0 ? tilesizx[tile] : 8) + 1 : 5;
-    }
-    x -= width / 2;
-    for (i = 0; p[i]; ++i)
-    {
-        short tile = fate_menu_glyph(p[i]);
-        int w = tile && tilesizx[tile] > 0 ? tilesizx[tile] : (tile ? 8 : 5);
-        if (tile)
-            rotatesprite((long)(x + w / 2) << 16, (long)y << 16,
-                         65536, 0, tile, shade, 0, 2,
+        short tile = fate_menu_glyph((unsigned char)text[i]);
+        if (tile && tilesizx[tile] > 0)
+            rotatesprite((long)x << 16, (long)y << 16, 65536, 0, tile, shade, 0, 0x12,
                          0, 0, xdim - 1, ydim - 1);
-        x += w + 1;
+        x += FATE_MENU_ADVANCE;
     }
+}
+
+/* draw_menu_entries.asm: centred at x=160 (len*advance >> 1) */
+static void fate_draw_menu_centered(int y, const char *text, signed char shade)
+{
+    fate_draw_menu_text(160 - ((int)strlen(text) * FATE_MENU_ADVANCE >> 1), y, text, shade);
 }
 
 /* status_panel.asm (0x1067a).  Everything is in 320x200 logical coordinates:
@@ -1239,7 +1327,7 @@ static void fate_draw_menu_text(int x, int y, const char *text, signed char shad
  *   key icons 0x82a (9,6), 0x829 (26,6), 0x82b (42,6) when owned.
  * Negative values are shown as 0.  The original passes dastat 0x82/0x92; bit
  * 0x80 (redraw on every page) is dropped because this engine would queue it.
- * [ASSUMED] glyph advance = tile width + 1 (the original uses a DS table). */
+ * Glyph advance is the constant 8 read from DS 0x12df4[0] in FATE.EXE. */
 static void fate_draw_number(int x, int y, long value, int shade)
 {
     char buf[16];
@@ -1253,7 +1341,7 @@ static void fate_draw_number(int x, int y, long value, int shade)
         tile = (short)(buf[i] + 0x7c9);
         rotatesprite((long)x << 16, (long)y << 16, 65536, 0, tile, (signed char)shade, 0,
                      0x12, 0, 0, xdim - 1, ydim - 1);
-        x += (tilesizx[tile] > 0 ? tilesizx[tile] : 8) + 1;
+        x += 8;                                  /* frame_state_12df4[0] */
     }
 }
 
@@ -1407,35 +1495,46 @@ static void fate_show_intro(void)
  * for confirmation (dispatch_main_menu.asm, "YES INDEED"/"NO ACTUALLY").
  * Text is drawn with Fate's recovered ART glyph mapping.  Submenus (options,
  * help) are not ported yet and are ignored rather than faked. */
-static void fate_menu_backdrop(int ingame)
+/* draw_menu_frame.asm / draw_menu_entries.asm: three layers, all top-left
+ * anchored and covering the whole 320x200 screen, so nothing of the 3D view
+ * shows through: title art 0x81f at y=0, panel 0x820 at y=75, and a 24-line
+ * overlay strip at y=75 (0x822 for the main menu, 0x832 for the quit
+ * confirmation).  The captions "MAIN MENU" / confirm title are passed to the
+ * original but their placement is not recovered, so they are not drawn. */
+static void fate_menu_backdrop(int overlay)
 {
-    if (ingame)
-    {
-        drawrooms(f_x, f_y, f_z, f_ang, f_horiz, f_sect);
-        drawmasks();
-    }
-    else
-        clearview(0);
-    rotatesprite(160L << 16, 100L << 16, 65536, 0, 0x81f, 0, 0, 2,
-                 0, 0, xdim - 1, ydim - 1);
+    rotatesprite(0, 0, 65536, 0, 0x81f, 0, 0, 0x12, 0, 0, xdim - 1, ydim - 1);
+    rotatesprite(0, 75L << 16, 65536, 0, 0x820, 0, 0, 0x12, 0, 0, xdim - 1, ydim - 1);
+    rotatesprite(0, 75L << 16, 65536, 0, (short)overlay, 0, 0, 0x12, 0, 0, xdim - 1, ydim - 1);
 }
 
-/* confirm_menu_action.asm: returns 1 for YES INDEED.  Defaults to NO
- * ACTUALLY so a stray Enter cannot quit by accident. */
-static int fate_confirm_quit(int ingame)
+/* Entries are laid out from y=100 in 16-line steps; disabled records are
+ * skipped entirely (draw_menu_entries.asm tests the enabled byte) and the
+ * selected entry is shade -1 against 8 for the others. */
+static void fate_menu_draw_list(const char **items, const unsigned char *enabled,
+                                int count, int selected)
+{
+    int i, y = 100;
+    for (i = 0; i < count; ++i)
+    {
+        if (!enabled[i]) continue;
+        fate_draw_menu_centered(y, items[i], (signed char)(i == selected ? -1 : 8));
+        y += FATE_MENU_SPACING;
+    }
+}
+
+/* confirm_menu_action.asm: returns 1 for YES INDEED.  The original starts on
+ * the first entry; this port starts on NO ACTUALLY so a stray Enter cannot
+ * quit by accident. */
+static int fate_confirm_quit(void)
 {
     static const char *items[2] = { "YES INDEED", "NO ACTUALLY" };
+    static const unsigned char enabled[2] = { 1, 1 };
     int selected = 1;
     for (;;)
     {
-        int i;
-        fate_menu_backdrop(ingame);
-        fate_draw_menu_text(160, 84, "QUIT TO DOS?", 0);
-        for (i = 0; i < 2; ++i)
-        {
-            if (i == selected) fate_draw_menu_text(104, 110 + i * 15, ">", 0);
-            fate_draw_menu_text(160, 110 + i * 15, items[i], i == selected ? -16 : 0);
-        }
+        fate_menu_backdrop(0x832);
+        fate_menu_draw_list(items, enabled, 2, selected);
         nextpage();
         _handle_events();
         sampletimer();
@@ -1458,7 +1557,10 @@ static int fate_confirm_quit(int ingame)
     }
 }
 
-/* Returns 0 = quit, 1 = new game (front menu only), 2 = resume (in-game). */
+/* main_menu_records.asm / dispatch_main_menu.asm: two record sets (before a
+ * game, and in-game when frame_state_772b8 != 0).  Selections 5/6 resume and
+ * 7 asks for confirmation.  OPTIONS / HELP submenus are not ported yet.
+ * Returns 0 = quit, 1 = new game (front menu only), 2 = resume (in-game). */
 static int fate_menu(int ingame)
 {
     static const char *items[8] = {
@@ -1471,19 +1573,8 @@ static int fate_menu(int ingame)
     int selected = ingame ? 6 : 0;
     for (;;)
     {
-        int i;
-        fate_menu_backdrop(ingame);
-        for (i = 0; i < 8; ++i)
-        {
-            signed char shade = enabled[i] ? (i == selected ? -16 : 0) : 32;
-            int item_y = 66 + i * 15;
-            /* An explicit chevron makes selection visible even when the
-             * palette shade difference is subtle. */
-            if (i == selected)
-                fate_draw_menu_text(91, item_y, ">", 0);
-            fate_draw_menu_text(160, item_y, items[i], shade);
-        }
-        fate_draw_menu_text(160, 190, "ARROWS SELECT   ENTER CONFIRM", 16);
+        fate_menu_backdrop(0x822);
+        fate_menu_draw_list(items, enabled, 8, selected);
         nextpage();
         _handle_events();
         sampletimer();
@@ -1510,11 +1601,10 @@ static int fate_menu(int ingame)
             if (selected == 6) return 2;
             if (selected == 7)
             {
-                if (fate_confirm_quit(ingame)) return 0;
+                if (fate_confirm_quit()) return 0;
                 continue;
             }
-            /* OPTIONS / HELP: recovered routines exist, stateful C ports are
-             * not complete.  Do not fake a submenu. */
+            /* OPTIONS / HELP: not ported; do not fake a submenu. */
         }
         _idle();
     }
