@@ -1,10 +1,9 @@
 /* fate.c -- Fate (October 18 1996 DOS demo) game layer for the 13Duke port.
  *
- * Ported from the Fate-RE reconstruction.  Every routine below names the
+ * Ported from the Fate-RE reconstruction. Every routine below names the
  * Fate-RE source it came from and the original FATE.EXE address where known.
- * Items marked [ASSUMED] are guesses that have not been checked against the
- * original binary (no demo assets were available when this was written);
- * items marked [STUB] are known-missing.  See FATE-PORT.md.
+ * Items marked [ASSUMED] remain behavioral approximations; items marked
+ * [STUB] are known-missing. See FATE-PORT.md for the current source audit.
  *
  * The Build engine itself is *not* ported here: 13Duke already carries a C
  * Build engine, and Fate-RE's engine sources are a disassembly of the same
@@ -90,12 +89,31 @@ static long  f_vz;                     /* vertical velocity (DS motion_state_62f
 static long  f_health_tenths = 1000;   /* DS:0x6319c, shown /10, cap 1000 */
 static long  f_armor_tenths  = 0;      /* DS:0x2263,  shown /10           */
 static short f_effect_count  = 0;      /* DS:0x225d  (top-left number)    */
-static short f_selected_weapon = 0;    /* DS:0x2be2                       */
-static short f_weapon_stock[8] = { 1, 1, 0, 0, 0, 0, 0, 0 };   /* DS:0x2277 */
+static short f_selected_weapon = 0;    /* DS:0x2be2: active weapon slot       */
+static short f_weapon_stock[8] = { 1, 1, 0, 0, 0, 0, 0, 0 };   /* primary ammo */
+static short f_weapon_alt_stock[8] = { 1, 1, 0, 0, 0, 0, 0, 0 }; /* alternate */
+/* Inventory-side weapon state used by sprite_interaction.c.  The 6x6 item
+ * grid is intentionally not fabricated: its 129-entry icon/type lookup data
+ * is not yet available in this port. */
+/* actor_initial_state.asm: availability table is {1,0,0,0,0,0,0,0};
+ * the next two tables are the separate primary/alternate stock arrays. */
+static short f_item_enabled[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+static short f_selected_inventory_slot;
+static short f_interaction_state[16];
+static short f_status_flag;
 
-static int   f_wpn_state;              /* weapon_animation_state: 0 idle, 4 primary attack */
-static int   f_wpn_tile;               /* weapon_tile: 0 = nothing drawn      */
-static long  f_wpn_tick;               /* last_frame_tick                     */
+static int   f_wpn_state;              /* 0 idle, 1 lowering, 2 start raise, 3 raising, 4 firing */
+static int   f_wpn_tile;               /* current ART tile                    */
+static int   f_wpn_end_tile;           /* current animation limit              */
+static int   f_wpn_pending_action;     /* 1 primary, 2 secondary               */
+static int   f_wpn_displayed_weapon;   /* slot whose offsets/drawing are active */
+static int   f_wpn_requested_weapon;  /* latest number-key request             */
+static int   f_wpn_transition_weapon; /* weapon captured for current change    */
+static int   f_wpn_frame_direction;    /* 0 = increment, -1 = decrement       */
+static int   f_wpn_fire_tile;          /* projectile trigger frame             */
+static int   f_wpn_projectile_type;    /* 0 melee, 1..3 projectile family      */
+static int   f_primary_latched, f_secondary_latched;
+static long  f_wpn_tick;               /* last_frame_tick                       */
 static long  f_input_word;             /* DS:0x5ac8f                         */
 static int   f_always_run;             /* DS:0x203e "toggled_word"           */
 static signed char f_in_fwd, f_in_str, f_in_turn;       /* 5ac8c/8d/8e       */
@@ -127,6 +145,14 @@ static long  f_msg_until;
 static int   f_use_held;
 
 static short f_movelist[FATE_MAXMOVING + 1];  static short f_movecount;
+static short f_projectile_list[513];          static short f_projectile_count;
+/* Exact Fate globals from FATE.EXE DS:12d84..12d90. The updater at 0x37ee0
+ * advances angle by scale*limit and reflects at 0/2048; the renderer consumes
+ * angle and scale directly. Initial DATA values are 1024, 1, 64, 1. */
+static long  f_wpn_bob_angle;
+static long  f_wpn_bob_scale;
+static long  f_wpn_bob_limit;
+static unsigned char f_wpn_idle;
 static short f_seqlist[FATE_MAXACTIVESEQ + 1]; static short f_seqcount;
 typedef struct { short sprite; unsigned short encoded; } FateEvent;
 static FateEvent f_events[FATE_MAXEVENTS + 1]; static short f_eventcount;
@@ -166,17 +192,25 @@ static Mix_Chunk *fate_sound_chunks[FATE_NUMSOUNDS];
 static Uint8      *fate_sound_bufs[FATE_NUMSOUNDS];
 static int  fate_snd_failed[FATE_NUMSOUNDS];
 static int  fate_audio_ready;
+static int  fate_sdl_audio_subsystem;
+static int  fate_mixer_open;
 static int  fate_dev_freq = 22050, fate_dev_chan = 2;
 static int  fate_chan_snd[FATE_SND_CHANNELS];
 
+static void fate_audio_shutdown(void);
+
 static int fate_open_sound_archive(void)
 {
-    static const char *names[] = { "sounds", "SOUNDS", "Sounds" };
+    static const char *names[] = {
+        "sounds", "SOUNDS", "Sounds",
+        "bin/sounds", "bin/SOUNDS", "bin/Sounds"
+    };
     unsigned char idx[4096];
     long size;
     int i;
 
-    for (i = 0; i < 3 && !fate_snd_fp; i++) fate_snd_fp = fopen(names[i], "rb");
+    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])) && !fate_snd_fp; i++)
+        fate_snd_fp = fopen(names[i], "rb");
     if (!fate_snd_fp)
     {
         fprintf(stderr, "FATE: sound archive \"sounds\" not found; silent\n");
@@ -213,23 +247,34 @@ static void fate_audio_init(void)
     { fate_sound_chunks[i] = NULL; fate_sound_bufs[i] = NULL; fate_snd_failed[i] = 0; }
     for (i = 0; i < FATE_SND_CHANNELS; ++i) fate_chan_snd[i] = -1;
 
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0 ||
-        Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) != 0)
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
     {
-        fprintf(stderr, "FATE: audio unavailable: %s\n", Mix_GetError());
+        fprintf(stderr, "FATE: SDL audio unavailable: %s\n", SDL_GetError());
         return;
     }
+    fate_sdl_audio_subsystem = 1;
+    if (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) != 0)
+    {
+        fprintf(stderr, "FATE: mixer unavailable: %s\n", Mix_GetError());
+        fate_audio_shutdown();
+        return;
+    }
+    fate_mixer_open = 1;
     if (!Mix_QuerySpec(&freq, &fmt, &chan) || fmt != AUDIO_S16SYS ||
         chan < 1 || chan > 2 || freq < 8000)
     {
         fprintf(stderr, "FATE: unsupported mixer format; silent\n");
-        Mix_CloseAudio();
+        fate_audio_shutdown();
         return;
     }
     fate_dev_freq = freq;
     fate_dev_chan = chan;
     Mix_AllocateChannels(FATE_SND_CHANNELS);
-    if (!fate_open_sound_archive()) { Mix_CloseAudio(); return; }
+    if (!fate_open_sound_archive())
+    {
+        fate_audio_shutdown();
+        return;
+    }
     fate_audio_ready = 1;
     printf("FATE: audio ready (%d Hz, %d ch), sounds archive loaded\n", freq, chan);
 }
@@ -237,17 +282,22 @@ static void fate_audio_init(void)
 static void fate_audio_shutdown(void)
 {
     int i;
-    if (!fate_audio_ready) return;
-    Mix_HaltChannel(-1);
+    if (fate_mixer_open) Mix_HaltChannel(-1);
     for (i = 0; i < FATE_NUMSOUNDS; ++i)
     {
-        if (fate_sound_chunks[i]) Mix_FreeChunk(fate_sound_chunks[i]);
+        if (fate_sound_chunks[i])
+        {
+            if (fate_mixer_open) Mix_FreeChunk(fate_sound_chunks[i]);
+            fate_sound_chunks[i] = NULL;
+        }
         if (fate_sound_bufs[i]) free(fate_sound_bufs[i]);
-        fate_sound_chunks[i] = NULL; fate_sound_bufs[i] = NULL;
+        fate_sound_bufs[i] = NULL;
     }
     if (fate_snd_fp) { fclose(fate_snd_fp); fate_snd_fp = NULL; }
-    Mix_CloseAudio();
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (fate_mixer_open) Mix_CloseAudio();
+    fate_mixer_open = 0;
+    if (fate_sdl_audio_subsystem) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    fate_sdl_audio_subsystem = 0;
     fate_audio_ready = 0;
 }
 
@@ -340,6 +390,59 @@ static void fate_sound(long id, long x, long y, long flags)
         if (fate_dev_chan == 2)                      /* [ASSUMED] pan 0 = left */
             Mix_SetPanning(ch, (Uint8)(255 - (pan >> 8)), (Uint8)(pan >> 8));
     }
+}
+
+/* text_selection.c: TEXT.DAT is a sequence of fixed 46-byte records; the
+ * first four bytes are metadata and the remaining 42 bytes are the message.
+ * The current project stores the loose archive in bin/, beside SOUNDS. */
+#define FATE_TEXT_RECORD_SIZE 46
+#define FATE_MAX_TEXT_RECORDS 64
+static unsigned char fate_text_records[FATE_MAX_TEXT_RECORDS][FATE_TEXT_RECORD_SIZE];
+static int fate_text_record_count;
+static int fate_text_ready;
+
+static void fate_text_init(void)
+{
+    static const char *names[] = { "TEXT.DAT", "text.dat", "bin/TEXT.DAT", "bin/text.dat" };
+    FILE *fp = NULL;
+    long size;
+    int i, count;
+
+    fate_text_ready = 0;
+    fate_text_record_count = 0;
+    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])) && !fp; ++i)
+        fp = fopen(names[i], "rb");
+    if (!fp)
+    {
+        fprintf(stderr, "FATE: TEXT.DAT not found; pickup messages use fallback text\n");
+        return;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0 || (size = ftell(fp)) < 0 ||
+        fseek(fp, 0, SEEK_SET) != 0)
+    {
+        fclose(fp);
+        fprintf(stderr, "FATE: TEXT.DAT could not be sized; fallback text enabled\n");
+        return;
+    }
+    count = (int)(size / FATE_TEXT_RECORD_SIZE);
+    if (count > FATE_MAX_TEXT_RECORDS) count = FATE_MAX_TEXT_RECORDS;
+    if (count <= 0 || fread(fate_text_records, FATE_TEXT_RECORD_SIZE,
+                            (size_t)count, fp) != (size_t)count)
+    {
+        fclose(fp);
+        fprintf(stderr, "FATE: TEXT.DAT records unreadable; fallback text enabled\n");
+        return;
+    }
+    fclose(fp);
+    fate_text_record_count = count;
+    fate_text_ready = 1;
+    printf("FATE: text archive loaded (%d records)\n", count);
+}
+
+static void fate_text_shutdown(void)
+{
+    fate_text_ready = 0;
+    fate_text_record_count = 0;
 }
 
 static void fate_activate_sector(short s);   /* sector_activation.asm, see below */
@@ -557,14 +660,16 @@ static void fate_melee(void)
     long hx = 0, hy = 0, hz = 0, dx, dy;
     short hs = -1, hw = -1, hsp = -1;
     long vx, vy, vz;
-    int mode = 0;                           /* fists  [ASSUMED] */
+    int mode = f_selected_weapon & 7;       /* Fate melee_mode carries selected slot */
 
     vx = sintable[(f_ang + 512) & 2047] >> 5;
     vy = sintable[f_ang & 2047] >> 5;
     vz = (100 - f_horiz) << 6;
     hitscan(f_x, f_y, f_z + 2048, f_sect, vx, vy, vz,
             &hs, &hw, &hsp, &hx, &hy, &hz, CLIPMASK1);   /* mask [ASSUMED] */
-    if (hs < 0) return;
+    /* Fate-RE's melee_trigger.c does not gate the near-hit test on hitsect;
+     * it always evaluates the returned hit coordinates, then separately
+     * checks hitsprite before starting a target sequence. */
     dx = hx - f_x;
     dy = hy - f_y;
     if (ksqrt(dx * dx + dy * dy) >= 350) return;
@@ -618,12 +723,51 @@ static void fate_move_listed_sprite(short s, long xv, long yv)
 
 /* ------------------------------------------------------------------------ */
 /*  Falling / bouncing objects  -- moving_sprite_physics.asm (0x13860)       */
-/*  Ported: gravity, clipmove, wall reflection, sector change, floor bounce, */
-/*  settle -> start_sequence, scatter off sprites, event append.             */
-/*  [STUB] the impact-tile effects for tiles 0x23e/0x262/0x353 and the tail  */
-/*  of the routine after the event check are not ported.  [ASSUMED] the wall */
-/*  reflection uses an analytic reflection, not the original fixed-point.    */
+/*  Ported: gravity, clipmove, original fixed-point wall reflection, floor  */
+/*  bounce/settle, event append, impact sequence and player blast damage.   */
+/*  Actor impulse propagation from sprite_blast.c remains unported.          */
 /* ------------------------------------------------------------------------ */
+static long fate_wrap_sub(long a, long b)
+{
+    return (long)((unsigned long)a - (unsigned long)b);
+}
+
+static long fate_abs_long_value(long value)
+{
+    /* Matches Build klabs() on the 32-bit game target, including INT_MIN. */
+    return value < 0 ? (long)(0UL - (unsigned long)value) : value;
+}
+
+/* The recovered sprite_blast.c damages the player by 400 tenths when the
+ * blast source is within a 1024-unit axis-aligned radius.  Its additional
+ * impulses to tag-100/101 actors are deferred with the actor subsystem. */
+static void fate_apply_sprite_blast(short source)
+{
+    long dx = fate_wrap_sub(f_x, sprite[source].x);
+    long dy = fate_wrap_sub(f_y, sprite[source].y);
+    if (fate_abs_long_value(dx) < 1024 && fate_abs_long_value(dy) < 1024)
+    {
+        f_health_tenths -= 400;
+        if (f_health_tenths < 0) f_health_tenths = 0;
+        fate_sound(15 + (fate_rand() & 1), 0, 0, 0);
+    }
+}
+
+/* Impact objects leave the moving-sprite list but remain in the world while
+ * their Fate sequence animates.  This is distinct from fate_remove_sprite(). */
+static void fate_unlist_moving_sprite(short s)
+{
+    short j;
+    for (j = 1; j <= f_movecount; ++j)
+        if (f_movelist[j] == s)
+        {
+            f_movelist[j] = f_movelist[f_movecount];
+            --f_movecount;
+            break;
+        }
+    sprite[s].extra &= (short)~0x4000;
+}
+
 static void fate_move_sprites(void)
 {
     short i = 1;
@@ -657,18 +801,18 @@ static void fate_move_sprites(void)
                 short w = (short)(hit & 0xfff);
                 long dx = wall[wall[w].point2].x - wall[w].x;
                 long dy = wall[wall[w].point2].y - wall[w].y;
-                long len = ksqrt(dx * dx + dy * dy);
-                if (len > 0)
-                {
-                    /* v' = 2(v.d)d - v, then negated like the original's
-                     * pre-negated inputs: bounce back off the wall */
-                    long vx = sp->xvel, vy = sp->yvel;
-                    long dot = (vx * dx + vy * dy) / len;
-                    long rx = (2 * dot * dx) / len - vx;
-                    long ry = (2 * dot * dy) / len - vy;
-                    sp->xvel = (short)(rx);
-                    sp->yvel = (short)(ry);
-                }
+                unsigned int angle = (unsigned int)(getangle(dx, dy) + 512) & 2047U;
+                long sin2 = ((long long)sintable[(angle + 512) & 2047] *
+                             (long long)sintable[angle & 2047]) >> 13;
+                long cos2 = sintable[(angle * 2 + 512) & 2047];
+                /* Exact recovered Build fixed-point transform: reflect in   */
+                /* the wall normal and retain one quarter of impact speed.   */
+                long vx = -(long)sp->xvel;
+                long vy = -(long)sp->yvel;
+                sp->xvel = (short)(((long long)vy * sin2 +
+                                    (long long)vx * cos2) >> 16);
+                sp->yvel = (short)(((long long)vx * sin2 -
+                                    (long long)vy * cos2) >> 16);
             }
         }
         if (sect >= 0 && sect != sp->sectnum) changespritesect(s, sect);
@@ -726,6 +870,16 @@ static void fate_move_sprites(void)
 
         if (hit && !removed && (sp->hitag & 0x200))
             fate_append_event(s, (unsigned short)hit);
+
+        if (hit && !removed &&
+            (sp->picnum == 0x23e || sp->picnum == 0x262 || sp->picnum == 0x353))
+        {
+            if ((unsigned long)hit < 0x8000UL) sp->extra |= 0x2000;
+            fate_start_sequence(s);
+            fate_apply_sprite_blast(s);
+            fate_unlist_moving_sprite(s);
+            removed = 1;
+        }
 
         if (!removed) i++;
         /* when an entry was swapped out, the swapped-in sprite is processed
@@ -818,12 +972,34 @@ static void fate_register_doors(void)
     }
 }
 
-/* select_item() shows which key the player is missing; the inventory UI is
- * not ported, so show a short message instead. [STUB] */
+/* text_selection.c / select_item(): select one of TEXT.DAT's fixed records
+ * and show its message for dispatch_ticks(3).  Inventory UI side effects are
+ * separate and remain unported; this restores the original text behaviour. */
 static void fate_select_item(int item)
 {
-    const char *k = (item == 0xf) ? "left" : (item == 0x10) ? "middle" : "right";
-    sprintf(f_msg, "You need the %s key", k);
+    const char *fallback = "";
+    if (fate_text_ready && item >= 0 && item < fate_text_record_count)
+    {
+        const unsigned char *src = fate_text_records[item] + 4;
+        size_t n = 0;
+        while (n < FATE_TEXT_RECORD_SIZE - 4 && src[n]) ++n;
+        if (n >= sizeof(f_msg)) n = sizeof(f_msg) - 1;
+        memcpy(f_msg, src, n);
+        f_msg[n] = 0;
+    }
+    else
+    {
+        if (item == 15) fallback = "BLUE KEY REQUIRED";
+        else if (item == 16) fallback = "RED KEY REQUIRED";
+        else if (item == 17) fallback = "YELLOW KEY REQUIRED";
+        else if (item == 12) fallback = "PICKED UP THE BLUE KEY";
+        else if (item == 13) fallback = "PICKED UP THE RED KEY";
+        else if (item == 14) fallback = "PICKED UP THE YELLOW KEY";
+        else if (item == 0) fallback = "PICKED UP AMMO";
+        else fallback = "ITEM COLLECTED";
+        strncpy(f_msg, fallback, sizeof(f_msg) - 1);
+        f_msg[sizeof(f_msg) - 1] = 0;
+    }
     f_msg_until = totalclock + 360;
 }
 
@@ -1116,10 +1292,10 @@ static void fate_start_hook(void)
 }
 
 /* ------------------------------------------------------------------------ */
-/*  Input  -- collect_input.asm (0x2d51a), keyboard part                     */
-/*  Acceleration 12 fwd / 24 strafe / 48 turn, drag 6 / 6 / 36, outputs      */
-/*  clamped -120..119 / -120..119 / -112..111, exactly as in the original.   */
-/*  Key bindings are mine ([ASSUMED]); Fate reads them from its config.      */
+/*  Input -- collect_input.asm (0x2d51a), keyboard half.  Default scancodes  */
+/*  are copied from key_binding_defaults.asm and its captions: Right Alt is  */
+/*  strafe modifier, comma/period strafe, A jump, Space use, Ctrl/Left Alt   */
+/*  primary/secondary weapon.  Configurable rebinding is not ported yet.     */
 /* ------------------------------------------------------------------------ */
 #define FATE_STRAFE_STEP   8           /* 3*step = 24; DS:0x13ba3 [ASSUMED]  */
 #define FATE_STRAFE_LIMIT  127         /* DS:0x13b9f [ASSUMED]               */
@@ -1135,13 +1311,13 @@ static void fate_decay(long *v, long d)
 
 static void fate_collect_input(void)
 {
-    int strafe_mod = KB_KeyPressed(sc_LeftAlt);
+    int strafe_mod = KB_KeyPressed(sc_RightAlt);
     int left  = KB_KeyPressed(sc_LeftArrow);
     int right = KB_KeyPressed(sc_RightArrow);
     long acc = FATE_STRAFE_STEP * 4 - FATE_STRAFE_STEP;      /* 24 */
 
     f_input_word = 0;
-    if (KB_KeyPressed(sc_Space))   f_input_word |= 0x01;     /* jump   */
+    if (KB_KeyPressed(sc_A))       f_input_word |= 0x01;     /* jump   */
     if (KB_KeyPressed(sc_Z))       f_input_word |= 0x02;     /* crouch */
     if (KB_KeyPressed(sc_PgUp))    f_input_word |= 0x04;     /* look up   */
     if (KB_KeyPressed(sc_PgDn))    f_input_word |= 0x08;     /* look down */
@@ -1159,10 +1335,22 @@ static void fate_collect_input(void)
     }
     if (KB_KeyPressed(sc_UpArrow))   f_kb_fwd = fate_clamp(f_kb_fwd + 12, -0x80, 0x7f);
     if (KB_KeyPressed(sc_DownArrow)) f_kb_fwd = fate_clamp(f_kb_fwd - 12, -0x80, 0x7f);
-    if (KB_KeyPressed(sc_A))
+    if (KB_KeyPressed(sc_Comma))
         f_kb_str = (f_kb_str + acc < FATE_STRAFE_LIMIT) ? f_kb_str + acc : FATE_STRAFE_LIMIT;
-    if (KB_KeyPressed(sc_D))
+    if (KB_KeyPressed(sc_Period))
         f_kb_str = (f_kb_str - acc > -FATE_STRAFE_LIMIT) ? f_kb_str - acc : -FATE_STRAFE_LIMIT;
+
+    /* Default action 22 is RUN LOCK (R); action 12 centres the view (Home). */
+    if (KB_KeyPressed(sc_R))
+    {
+        KB_ClearKeyDown(sc_R);
+        f_always_run = !f_always_run;
+    }
+    if (KB_KeyPressed(sc_Home))
+    {
+        KB_ClearKeyDown(sc_Home);
+        f_horiz = 100;
+    }
 
     fate_decay(&f_kb_turn, 0x24);
     fate_decay(&f_kb_str, 6);
@@ -1369,50 +1557,559 @@ static void fate_draw_status_panel(void)
     if (f_icon_right) fate_draw_icon(42, 4 + 2, 0x82b);
 }
 
-/* Fists: weapon slot 0.  Ported from weapon_animation.asm (state machine) and
- * draw_weapon_overlay.asm / gameplay_frame.asm (placement).
- *  - weapon_animation_tables.asm: the per-frame (x,y) offsets are indexed by
- *    tile - 1053; the primary attack uses tiles 1057..1059 -> (25,109),
- *    (0,133), (12,160).
- *  - draw_weapon_overlay.asm calls rotatesprite(((phase>>8) + x - 16) << 16,
- *    (bob + y + 9) << 16, 0x10000, 0, tile, -64, 0, dastat 0x12, window).
- *    dastat bit 4 (16) zeroes the ART hotspot, so (sx,sy) is the sprite's
- *    TOP-LEFT corner, not its centre.  That puts the 150x91 frame 1057 at
- *    (9,118) so it reaches the bottom edge, 1058 at (-16,142), 1059 at (-4,169).
- *  - the frame advances one tile each time the free-running clock has moved
- *    more than 6 ticks; after 1059 the weapon returns to its ready tile (0 for
- *    fists = nothing drawn).
- * [STUB] walking bob ([12d84]/[12d88]) is not ported, so it is drawn steady;
- * the shared word for frame 0's X (DS:0x12868) is unknown but frame 0 is not a
- * fist frame. */
-static const short fate_wpn0_off[7][2] =
-    { {0,106}, {202,108}, {253,124}, {0,0}, {25,109}, {0,133}, {12,160} };
+/* Fate's recovered weapon_animation.c / level_animation_data.c tables.
+ * The DOS input_actions.c uses number keys 1..4 to request slots 0..3.
+ * Slots 4..7 have no recovered weapon definitions in level_animation_data.c.
+ */
+typedef struct FateWeaponAnimation {
+    short base_tile, ready_tile;
+    short lower_start, lower_end;
+    short primary_start, primary_end, primary_fire, primary_projectile;
+    short secondary_start, secondary_end, secondary_fire, secondary_projectile;
+} FateWeaponAnimation;
 
-static void fate_weapon_trigger(void)
+static const FateWeaponAnimation fate_weapon_animations[4] = {
+    {    0,    0,    0,    0, 1057, 1059, 1057, 0, 1053, 1055, 1053, 0 },
+    { 1033, 1035, 1036, 1038, 1039, 1041, 1040, 2, 1042, 1050, 1048, 0 },
+    { 1021, 1024, 1025, 1027, 1029, 1032, 1030, 1,    0,    0,    0, 0 },
+    { 1067, 1069, 1069, 1067, 1073, 1073, 1073, 3, 1070, 1072, 1070, 1 }
+};
+
+/* Frame offsets are copied from Fate-RE level_animation_data.c's
+ * weapon_frame_tail. Slot 0's first X is board7_trigger_sectors[15] = 159.
+ * The old port used zero there, which misplaced the first secondary-fist frame.
+ */
+static const short fate_weapon_offsets[4][18][2] = {
+    {
+        {159,106}, {202,108}, {253,124}, {0,0}, {25,109}, {0,133}, {12,160}
+    },
+    {
+        {191,175}, {160,160}, {142,144}, {141,157}, {146,170}, {150,183},
+        {149,137}, {151,122}, {144,142}, {157,183}, {115,45}, {59,0},
+        {0,0}, {40,38}, {57,136}, {0,0}, {0,0}, {142,167}
+    },
+    {
+        {155,186}, {147,157}, {138,147}, {126,130}, {138,147}, {147,157},
+        {155,186}, {0,0}, {131,110}, {136,135}, {135,131}, {133,133}
+    },
+    {
+        {140,166}, {0,146}, {0,131}, {0,116}, {0,98}, {0,124},
+        {0,126}, {0,140}
+    }
+};
+
+/* player_projectile.c / projectile_update.c.
+ * Fate's projectile families are actual world sprites, not a hitscan attack:
+ *   type 1 -> tile 0x31d, sequence 1, launch sound 27
+ *   type 2 -> tile 0x30b, sequence 10 (803..806 blast), launch sound 46
+ *   type 3 -> tile 0x302, sequence 1, launch sound 64
+ * The original actor-health table is not ported, so hits on actors with no
+ * world sequence can only stop the projectile and play its impact sequence.
+ */
+static void fate_projectile_unlink(short slot)
 {
-    if (f_wpn_state != 0) return;
+    if (slot < 0 || slot >= f_projectile_count) return;
+    f_projectile_list[slot] = f_projectile_list[f_projectile_count - 1];
+    --f_projectile_count;
+}
+
+static short fate_spawn_player_projectile(int type, long x, long y, long z,
+                                          short sect, long vx, long vy, long vz)
+{
+    short n;
+    int tile, tag;
+
+    if (type == 1) { tile = 0x31d; tag = 0x0100; }
+    else if (type == 2) { tile = 0x30b; tag = 0x0a00; }
+    else if (type == 3) { tile = 0x302; tag = 0x0100; }
+    else return -1;
+
+    if (sect < 0 || sect >= numsectors) return -1;
+    if (f_projectile_count >= 511)
+    {
+        puts("FATE: projectile list overflow");
+        return -1;
+    }
+
+    n = (short)insertsprite(sect, 0);
+    if (n < 0) return -1;
+    sprite[n].x = x;
+    sprite[n].y = y;
+    sprite[n].z = z;
+    sprite[n].cstat = 128;
+    sprite[n].picnum = (short)tile;
+    sprite[n].shade = -64;
+    sprite[n].pal = 0;
+    sprite[n].clipdist = 0;
+    sprite[n].xrepeat = 8;
+    sprite[n].yrepeat = 8;
+    sprite[n].xoffset = 0;
+    sprite[n].yoffset = 0;
+    sprite[n].ang = 0;
+    sprite[n].owner = 1;
+    sprite[n].xvel = (short)vx;
+    sprite[n].yvel = (short)vy;
+    sprite[n].zvel = (short)vz;
+    sprite[n].lotag = (short)tag;
+    sprite[n].hitag = 0;
+    sprite[n].extra = 0;
+    f_projectile_list[f_projectile_count++] = n;
+    if (type == 1) fate_sound(27, 0, 0, 0);
+    else if (type == 2) fate_sound(46, 0, 0, 0);
+    else if (type == 3) fate_sound(64, 0, 0, 0);
+    return n;
+}
+
+static void fate_projectile_impact(short projectile, short target)
+{
+    if (target >= 0 && target < MAXSPRITES &&
+        sprite[target].statnum < MAXSTATUS)
+    {
+        /* A target's own high lotag byte selects its Fate sequence. */
+        if ((sprite[target].lotag & 0xff00) != 0)
+            fate_start_sequence(target);
+        /* Switch sprites are hit by the low lotag 4 convention. */
+        if ((sprite[target].lotag & 255) == 4)
+            fate_dispatch_hit(sprite[target].hitag & 255);
+    }
+
+    /* The projectile's high lotag byte selects its impact effect. In
+     * particular, family 2 becomes Fate sequence 10 (tiles 803..806). */
+    if (projectile >= 0 && projectile < MAXSPRITES &&
+        sprite[projectile].statnum < MAXSTATUS)
+        fate_start_sequence(projectile);
+}
+
+static void fate_update_projectiles(void)
+{
+    short i = 0;
+    while (i < f_projectile_count)
+    {
+        short n = f_projectile_list[i];
+        spritetype *sp;
+        long oldx, oldy, oldz, xvect, yvect, dz, ret;
+        unsigned long code;
+        short target = -1;
+
+        if (n < 0 || n >= MAXSPRITES || sprite[n].statnum >= MAXSTATUS)
+        {
+            fate_projectile_unlink(i);
+            continue;
+        }
+        sp = &sprite[n];
+        oldx = sp->x;
+        oldy = sp->y;
+        oldz = sp->z;
+
+        /* projectile_update.c advances x/y by velocity*ticks*4096 and z by
+         * velocity*ticks/4, then calls Fate's move_sprite_.  fate_movesprite
+         * is the port's equivalent: importantly it uses FATE_CLIP/CLIPMASK0.
+         * The previous draft used CLIPMASK1, which ignores Fate's blocking
+         * sprites (whose cstat uses bit 0), explaining missiles passing
+         * through barrels and behaving unlike the DOS projectiles. */
+        xvect = (long)sp->xvel * FATE_TPS * 4096L;
+        yvect = (long)sp->yvel * FATE_TPS * 4096L;
+        dz = ((long)sp->zvel * FATE_TPS) >> 2;
+        ret = fate_movesprite(n, xvect, yvect, dz, 16, 16);
+
+        if (ret != 0)
+        {
+            code = (unsigned long)ret & 0xffffUL;
+            if (code >= 0xc000UL && code < 0xd000UL)
+            {
+                unsigned long hit = code - 0xc000UL;
+                if (hit < MAXSPRITES) target = (short)hit;
+            }
+
+            /* projectile_update.c resolves every collision at the midpoint
+             * between the last and current positions before starting impact. */
+            sp = &sprite[n];
+            sp->x = oldx + (sp->x - oldx) / 2;
+            sp->y = oldy + (sp->y - oldy) / 2;
+            sp->z = oldz + (sp->z - oldz) / 2;
+
+            fate_projectile_unlink(i);
+            fate_projectile_impact(n, target);
+            continue;
+        }
+        ++i;
+    }
+}
+
+static void fate_fire_weapon(int projectile_type)
+{
+    long x, y, z, vx, vy, vz, aim_x, aim_y;
+    long hx = 0, hy = 0, hz = 0, dx, dy, distance;
+    short hs = -1, hw = -1, hsp = -1, sect;
+    short projectile;
+    int immediate = 0;
+
+    if (projectile_type == 0)
+    {
+        fate_melee();
+        return;
+    }
+    if (f_selected_weapon < 0 || f_selected_weapon >= 4) return;
+    if (f_weapon_stock[f_selected_weapon] <= 0) return;
+    if (projectile_type < 1 || projectile_type > 3) return;
+
+    /* player_projectile.c: projectile type 3 starts slightly off-axis; the
+     * other weapon families use the player's exact forward vector. */
+    --f_weapon_stock[f_selected_weapon];
+    vx = sintable[(f_ang + 512) & 2047] >> 5;
+    vy = sintable[f_ang & 2047] >> 5;
+    vz = (100 - f_horiz) * 64;
+    aim_x = vx;
+    aim_y = vy;
+    if (f_selected_weapon == 3)
+    {
+        aim_x = sintable[(f_ang + 527) & 2047] >> 5;
+        aim_y = sintable[(f_ang + 15) & 2047] >> 5;
+    }
+
+    hitscan(f_x, f_y, f_z + 2048, f_sect, vx, vy, vz,
+            &hs, &hw, &hsp, &hx, &hy, &hz, CLIPMASK1);
+    dx = hx - f_x;
+    dy = hy - f_y;
+    distance = ksqrt((long)((unsigned long)dx * (unsigned long)dx +
+                            (unsigned long)dy * (unsigned long)dy));
+
+    x = f_x;
+    y = f_y;
+    z = f_z + 2048;
+    if (hsp >= 0 && hsp < MAXSPRITES && distance < 1024)
+    {
+        immediate = 1;
+        x = hx;
+        y = hy;
+        z = hz;
+    }
+    else
+    {
+        if (distance >= 512)
+        {
+            x += aim_x;
+            y += aim_y;
+        }
+        z += vz;
+    }
+
+    sect = f_sect;
+    updatesector(x, y, &sect);
+    if (sect < 0) return;
+
+    /* SPAWN in player_projectile.c plays the family launch sound and creates
+     * the visible missile sprite with its original tile/tag/velocity fields. */
+    projectile = fate_spawn_player_projectile(projectile_type, x, y, z,
+                                               sect, vx, vy, vz);
+    if (projectile < 0) return;
+
+    if (immediate)
+    {
+        /* The DOS code backs a distant immediate hit one velocity step away
+         * from the contact point before applying the impact/sequence. */
+        if (distance > 700)
+        {
+            sprite[projectile].x -= vx;
+            sprite[projectile].y -= vy;
+            sprite[projectile].z -= vz;
+        }
+        fate_projectile_unlink((short)(f_projectile_count - 1));
+        fate_projectile_impact(projectile, hsp);
+    }
+}
+
+static void fate_weapon_trigger(int action)
+{
+    const FateWeaponAnimation *w;
+    short start, end, fire, type;
+
+    if (f_wpn_state != 0 || f_selected_weapon < 0 || f_selected_weapon >= 4)
+        return;
+    w = &fate_weapon_animations[f_selected_weapon];
+
+    /* player_weapon_tail.c: primary on slot 1 falls back to its alternate
+     * action when primary stock is empty. Other empty primary slots do not. */
+    if (action == 1 && f_selected_weapon == 1 &&
+        f_weapon_stock[1] <= 0 && f_weapon_alt_stock[1] > 0)
+        action = 2;
+
+    if (action == 2)
+    {
+        if (!w->secondary_start) return;
+        if (f_selected_weapon > 0 && f_weapon_alt_stock[f_selected_weapon] <= 0)
+            return;
+        start = w->secondary_start;
+        end = w->secondary_end;
+        fire = w->secondary_fire;
+        type = w->secondary_projectile;
+    }
+    else
+    {
+        if (f_selected_weapon > 0 && f_weapon_stock[f_selected_weapon] <= 0)
+            return;
+        start = w->primary_start;
+        end = w->primary_end;
+        fire = w->primary_fire;
+        type = w->primary_projectile;
+    }
+
+    f_wpn_displayed_weapon = f_selected_weapon;
+    f_wpn_tile = start;
+    f_wpn_end_tile = end;
+    f_wpn_fire_tile = fire;
+    f_wpn_projectile_type = type;
+    f_wpn_frame_direction = (start <= end) ? 0 : -1;
     f_wpn_state = 4;
-    f_wpn_tile = 1057;                 /* primary_start_tile; fire frame == start */
-    fate_melee();                      /* fire_player_projectile(type 0) */
+    f_wpn_tick = totalclock;
+    if (f_wpn_tile == f_wpn_fire_tile)
+        fate_fire_weapon(f_wpn_projectile_type);
+}
+
+/* The original input_actions.c clears the number-key event even when the
+ * requested slot is unavailable. Number keys are weapon selection, not
+ * inventory-grid cursor movement: 1=fists, 2=slot 1, 3=slot 2, 4=slot 3. */
+static void fate_weapon_collect_input(void)
+{
+    int primary, secondary;
+
+    if (KB_KeyPressed(sc_1))
+    {
+        KB_ClearKeyDown(sc_1);
+        f_wpn_requested_weapon = 0;
+    }
+    if (KB_KeyPressed(sc_2))
+    {
+        KB_ClearKeyDown(sc_2);
+        if (f_item_enabled[1] == 1)
+            f_wpn_requested_weapon = 1;
+    }
+    if (KB_KeyPressed(sc_3))
+    {
+        KB_ClearKeyDown(sc_3);
+        if (f_item_enabled[2] == 1 &&
+            (f_weapon_stock[2] > 0 || f_weapon_alt_stock[2] > 0))
+            f_wpn_requested_weapon = 2;
+    }
+    if (KB_KeyPressed(sc_4))
+    {
+        KB_ClearKeyDown(sc_4);
+        if (f_item_enabled[3] == 1 && f_weapon_stock[3] > 0)
+            f_wpn_requested_weapon = 3;
+    }
+
+    primary = KB_KeyPressed(sc_LeftControl);
+    secondary = KB_KeyPressed(sc_LeftAlt);
+
+    /* The DOS primary fist press is latched/consumed. Primary gun fire repeats
+     * while held. Secondary attacks are edge-triggered and consume one press. */
+    if (!primary) f_primary_latched = 0;
+    else if (f_wpn_requested_weapon == 0)
+    {
+        if (!f_primary_latched)
+        {
+            f_primary_latched = 1;
+            f_wpn_pending_action = 1;
+        }
+    }
+    else
+        f_wpn_pending_action = 1;
+
+    if (!secondary) f_secondary_latched = 0;
+    else if (!f_secondary_latched)
+    {
+        f_secondary_latched = 1;
+        f_wpn_pending_action = 2;  /* DOS secondary action is processed after primary */
+    }
 }
 
 static void fate_weapon_update(void)
 {
+    const FateWeaponAnimation *w;
     int advance = 0;
-    if (totalclock - f_wpn_tick > 6) { f_wpn_tick = totalclock; advance = 1; }
-    if (f_wpn_state == 4 && advance)
+    short tile;
+
+    if (totalclock - f_wpn_tick > 6)
     {
-        if (f_wpn_tile < 1059) f_wpn_tile++;
-        else { f_wpn_state = 0; f_wpn_tile = 0; }
+        f_wpn_tick = totalclock;
+        advance = 1;
+    }
+
+    if (f_wpn_state == 0)
+    {
+        if (f_wpn_requested_weapon != f_selected_weapon)
+        {
+            w = &fate_weapon_animations[f_selected_weapon];
+            f_wpn_transition_weapon = f_wpn_requested_weapon;
+            f_wpn_displayed_weapon = f_selected_weapon;
+            f_wpn_tile = w->lower_start;
+            f_wpn_end_tile = w->lower_end;
+            f_wpn_frame_direction = (f_wpn_tile <= f_wpn_end_tile) ? 0 : -1;
+            f_wpn_state = 1;
+            return;
+        }
+        if (f_wpn_pending_action)
+        {
+            tile = (short)f_wpn_pending_action;
+            f_wpn_pending_action = 0;
+            fate_weapon_trigger(tile);
+        }
+        return;
+    }
+
+    if (f_wpn_state == 1) /* LOWERING */
+    {
+        if (f_wpn_frame_direction == 0)
+        {
+            if (f_wpn_tile >= f_wpn_end_tile) f_wpn_state = 2;
+            else if (advance) ++f_wpn_tile;
+        }
+        else
+        {
+            if (f_wpn_tile <= f_wpn_end_tile) f_wpn_state = 2;
+            else if (advance) --f_wpn_tile;
+        }
+        return;
+    }
+
+    if (f_wpn_state == 2) /* START_RAISING */
+    {
+        w = &fate_weapon_animations[f_wpn_transition_weapon];
+        f_wpn_state = 3;
+        f_wpn_displayed_weapon = f_wpn_transition_weapon;
+        f_wpn_tile = w->base_tile;
+        f_wpn_end_tile = w->ready_tile;
+        f_wpn_frame_direction = (f_wpn_tile <= f_wpn_end_tile) ? 0 : -1;
+        return;
+    }
+
+    if (f_wpn_state == 3) /* RAISING */
+    {
+        if (f_wpn_frame_direction == 0)
+        {
+            if (f_wpn_tile >= f_wpn_end_tile)
+            {
+                f_selected_weapon = f_wpn_transition_weapon;
+                f_wpn_state = 0;
+            }
+            else if (advance) ++f_wpn_tile;
+        }
+        else
+        {
+            if (f_wpn_tile <= f_wpn_end_tile)
+            {
+                f_selected_weapon = f_wpn_transition_weapon;
+                f_wpn_state = 0;
+            }
+            else if (advance) --f_wpn_tile;
+        }
+        return;
+    }
+
+    if (f_wpn_state == 4 && advance) /* FIRING */
+    {
+        if (f_wpn_frame_direction == 0)
+        {
+            if (f_wpn_tile >= f_wpn_end_tile)
+            {
+                w = &fate_weapon_animations[f_selected_weapon];
+                f_wpn_tile = w->ready_tile;
+                f_wpn_displayed_weapon = f_selected_weapon;
+                f_wpn_state = 0;
+            }
+            else
+            {
+                ++f_wpn_tile;
+                if (f_wpn_tile == f_wpn_fire_tile)
+                    fate_fire_weapon(f_wpn_projectile_type);
+            }
+        }
+        else
+        {
+            if (f_wpn_tile <= f_wpn_end_tile)
+            {
+                w = &fate_weapon_animations[f_selected_weapon];
+                f_wpn_tile = w->ready_tile;
+                f_wpn_displayed_weapon = f_selected_weapon;
+                f_wpn_state = 0;
+            }
+            else
+            {
+                --f_wpn_tile;
+                if (f_wpn_tile == f_wpn_fire_tile)
+                    fate_fire_weapon(f_wpn_projectile_type);
+            }
+        }
     }
 }
 
-static void fate_draw_fist(void)
+/* Exact port of the original updater at FATE.EXE 0x37ee0.
+ * The machine-code sequence is:
+ *   angle += scale * limit;
+ *   if angle >= 0x800: angle=0x800, scale=-1;
+ *   if angle <= 0:     angle=0,     scale=1;
+ *   if idle and 0x330 < angle < 0x4d0: angle=0x400, scale=0;
+ *   if moving and scale==0:            angle=0x400, scale=1.
+ * The draw routine sets idle/limit after this updater runs, exactly as the
+ * original frame order does. No extra easing, amplitude, or phase speed is
+ * introduced by the port. */
+static void fate_update_weapon_bob(void)
 {
-    int idx = f_wpn_tile - 1053;
-    if (!f_wpn_tile || idx < 0 || idx > 6) return;
-    rotatesprite((long)(fate_wpn0_off[idx][0] - 16) * 65536L,
-                 (long)(fate_wpn0_off[idx][1] + 9) * 65536L,
+    f_wpn_bob_angle += f_wpn_bob_scale * f_wpn_bob_limit;
+
+    if (f_wpn_bob_angle >= 0x800)
+    {
+        f_wpn_bob_angle = 0x800;
+        f_wpn_bob_scale = -1;
+    }
+    if (f_wpn_bob_angle <= 0)
+    {
+        f_wpn_bob_angle = 0;
+        f_wpn_bob_scale = 1;
+    }
+
+    if (f_wpn_idle)
+    {
+        if (f_wpn_bob_angle > 0x330 && f_wpn_bob_angle < 0x4d0)
+        {
+            f_wpn_bob_angle = 0x400;
+            f_wpn_bob_scale = 0;
+        }
+    }
+    else if (f_wpn_bob_scale == 0)
+    {
+        f_wpn_bob_angle = 0x400;
+        f_wpn_bob_scale = 1;
+    }
+}
+
+/* Port of render_gameplay_weapon.c + draw_weapon_overlay.c. These flags are
+ * updated during drawing, after fate_update_weapon_bob(), as in the original
+ * frame. The actual screen offsets are derived from angle/scale at draw time. */
+static void fate_draw_weapon(void)
+{
+    int slot = f_wpn_displayed_weapon;
+    int frame;
+    long bob_x, bob_y;
+    int movement, running;
+
+    if (slot < 0 || slot >= 4 || !f_wpn_tile) return;
+
+    movement = (f_in_fwd != 0 || f_in_str != 0 || f_in_turn != 0);
+    running = ((f_input_word & 0x100) != 0);
+    f_wpn_bob_limit = running ? 144 : 64;
+    f_wpn_idle = (unsigned char)!movement;
+
+    if (slot == 0)
+        frame = f_wpn_tile - 1053;
+    else
+        frame = f_wpn_tile - fate_weapon_animations[slot].base_tile;
+    if (frame < 0 || frame >= 18) return;
+
+    bob_x = f_wpn_bob_angle >> 8;
+    bob_y = f_wpn_bob_scale * (sintable[f_wpn_bob_angle & 2047] >> 11);
+    rotatesprite((long)(fate_weapon_offsets[slot][frame][0] - 16 + bob_x) * 65536L,
+                 (long)(fate_weapon_offsets[slot][frame][1] + bob_y + 9) * 65536L,
                  65536, 0, f_wpn_tile, -64, 0, 0x12,
                  0, 0, xdim - 1, ydim - 1);
 }
@@ -1425,7 +2122,7 @@ static void fate_render(const char *mapname)
     drawmasks();
     fate_draw_status_panel();
     fate_weapon_update();
-    fate_draw_fist();
+    fate_draw_weapon();
     if (totalclock < f_msg_until && f_msg[0])
         printext256((xdim - (long)strlen(f_msg) * 8) >> 1, ydim - 24, 31, -1, f_msg, 0);
     if (f_overlay)
@@ -1610,13 +2307,144 @@ static int fate_menu(int ingame)
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/*  Pickups -- Fate-RE sprite_interaction.c.  Direct status/weapon pickups   */
+/*  are ported.  Record-based 6x6 inventory items stay in-world because the  */
+/*  129-entry icon/type table and inventory UI are not yet integrated.       */
+/* ------------------------------------------------------------------------ */
+static void fate_collect_pickups_in_sector(short sect)
+{
+    short i, next;
+    if (sect < 0 || sect >= numsectors) return;
+
+    for (i = headspritesect[sect]; i >= 0; i = next)
+    {
+        long dx, dy, dz;
+        short tile, tag;
+        int consumed = 1, sound = -1, text_item = -1;
+
+        next = nextspritesect[i];
+        if (sprite[i].cstat & 0x8000) continue;
+        dx = fate_abs_long_value(fate_wrap_sub(f_x, sprite[i].x));
+        dy = fate_abs_long_value(fate_wrap_sub(f_y, sprite[i].y));
+        if ((unsigned long)dx + (unsigned long)dy >= 512UL) continue;
+        tile = sprite[i].picnum;
+        if (tile < 0 || tile >= MAXTILES) continue;
+        dz = (sprite[i].z >> 8) - (tilesizy[tile] >> 1);
+        dz = fate_abs_long_value((f_z >> 8) - dz);
+        if (dz > 55) continue;
+
+        tag = sprite[i].hitag & 255;
+        if (tag >= 1 && tag <= 15) f_interaction_state[tag] = 1;
+
+        switch (tile)
+        {
+            case 507: case 672:
+                f_icon_left |= 1; sound = 6; text_item = 12; break;
+            case 508: case 673:
+                f_icon_mid |= 1; sound = 6; text_item = 13; break;
+            case 509: case 674:
+                f_icon_right |= 1; sound = 6; text_item = 14; break;
+            case 603:
+                if (f_health_tenths >= 1000) { consumed = 0; break; }
+                f_health_tenths += 250;
+                if (f_health_tenths > 1000) f_health_tenths = 1000;
+                sound = 9; text_item = 6; break;
+            case 608:
+                if (f_health_tenths >= 1000) { consumed = 0; break; }
+                f_health_tenths += 250;
+                if (f_health_tenths > 1000) f_health_tenths = 1000;
+                sound = 9; text_item = 10; break;
+            case 638:
+                if (f_health_tenths >= 1000) { consumed = 0; break; }
+                f_health_tenths += 150;
+                if (f_health_tenths > 1000) f_health_tenths = 1000;
+                sound = 9; text_item = 9; break;
+            case 578:
+                f_armor_tenths += 500; sound = 6; text_item = 4; break;
+            case 577:
+                f_effect_count += 20; sound = 8; text_item = 1; break;
+            case 588:
+                f_effect_count++; sound = 8; text_item = 1; break;
+            case 589:
+                f_effect_count += 5; sound = 8; text_item = 1; break;
+            case 590:
+                f_status_flag = 1; sound = 8; text_item = 7; break;
+
+            /* Ammo for weapon slots already unlocked by their acquisition item. */
+            case 1209:
+                if (!f_weapon_stock[1] && f_selected_inventory_slot < 1 && f_item_enabled[1])
+                    f_selected_inventory_slot = 1;
+                f_weapon_stock[1] += 30; sound = 8; text_item = 0; break;
+            case 586:
+                if (!f_weapon_stock[2] && f_selected_inventory_slot < 2 && f_item_enabled[2])
+                    f_selected_inventory_slot = 2;
+                f_weapon_stock[2] += 15; sound = 8; text_item = 0; break;
+            case 587:
+                if (!f_weapon_stock[2] && f_selected_inventory_slot < 2 && f_item_enabled[2])
+                    f_selected_inventory_slot = 2;
+                f_weapon_stock[2] += 50; sound = 8; text_item = 0; break;
+            case 641:
+                if (!f_weapon_stock[3] && f_selected_inventory_slot < 3 && f_item_enabled[3])
+                    f_selected_inventory_slot = 3;
+                f_weapon_stock[3] += 50; sound = 8; text_item = 0; break;
+            case 642:
+                if (!f_weapon_stock[3] && f_selected_inventory_slot < 3 && f_item_enabled[3])
+                    f_selected_inventory_slot = 3;
+                f_weapon_stock[3] += 150; sound = 8; text_item = 0; break;
+
+            /* Weapon acquisition also enables its inventory slot. */
+            case 564:
+                if (!f_item_enabled[1] && f_selected_inventory_slot < 1) f_selected_inventory_slot = 1;
+                f_weapon_stock[1] += 5; f_item_enabled[1] = 1;
+                sound = 8; text_item = 8; break;
+            case 556: case 611:
+                if (!f_item_enabled[2] && f_selected_inventory_slot < 2) f_selected_inventory_slot = 2;
+                f_weapon_stock[2] += 25; f_item_enabled[2] = 1;
+                sound = 8; text_item = 2; break;
+            case 613:
+                if (!f_item_enabled[3] && f_selected_inventory_slot < 3) f_selected_inventory_slot = 3;
+                f_weapon_stock[3] += 50; f_item_enabled[3] = 1;
+                sound = 8; text_item = 3; break;
+
+            default:
+                /* Original grid items need lookup_record_value() and the
+                 * inventory_grid[6][6] record insertion path; leave them intact. */
+                consumed = 0;
+                break;
+        }
+
+        if (!consumed) continue;
+        if (sound >= 0) fate_sound(sound, 0, 0, 0);
+        if (text_item >= 0) fate_select_item(text_item);
+        fate_remove_sprite(i);
+    }
+}
+
+static void fate_collect_pickups(void)
+{
+    short w, n;
+    if (f_sect < 0 || f_sect >= numsectors) return;
+    fate_collect_pickups_in_sector(f_sect);
+    for (w = sector[f_sect].wallptr;
+         w < sector[f_sect].wallptr + sector[f_sect].wallnum; ++w)
+    {
+        n = wall[w].nextsector;
+        if (n >= 0 && n < numsectors && n != f_sect)
+            fate_collect_pickups_in_sector(n);
+    }
+}
+
 static void fate_tick(void)
 {
     fate_collect_input();
     fate_player_motion();
-    if (KB_KeyPressed(sc_LeftControl)) fate_weapon_trigger();
+    fate_collect_pickups();
+    fate_weapon_collect_input();
+    fate_update_weapon_bob();
     fate_move_sprites();
-    if (KB_KeyPressed(sc_E) || KB_KeyPressed(sc_Enter))          /* use: on press */
+    fate_update_projectiles();
+    if (KB_KeyPressed(sc_Space))     /* default key_action_10: OPEN/CLOSE */
     { if (!f_use_held) { f_use_held = 1; fate_use(); } }
     else f_use_held = 0;
     fate_update_doors();
@@ -1630,9 +2458,11 @@ static void fate_usage(void)
     puts("FATE (13Duke port) usage:  13duke [map]");
     puts("  maps: nukeland v15 security alter power power2 basment start tst08..tst24 doors");
     puts("  default map: start");
-    puts("  keys: Up/Down move, Left/Right turn, A/D strafe, Alt+Left/Right strafe,");
-    puts("        Shift run, Space jump, Z crouch, PgUp/PgDn look, Ctrl punch, E/Enter use,");
-    puts("        F1 overlay, Esc menu (Esc again resumes)");
+    puts("  keys: Up/Down move, Left/Right turn, RightAlt+Left/Right strafe,");
+    puts("        comma/period strafe, LeftShift run, R run lock, A jump, Z crouch,");
+    puts("        PgUp/PgDn look, Home centre view, Ctrl/LeftAlt primary/secondary attack,");
+    puts("        1 fists, 2-4 select unlocked weapons, Space open/close, F1 overlay,");
+    puts("        Esc menu (Esc again resumes)");
 }
 
 int fate_main(int argc, char **argv)
@@ -1723,6 +2553,7 @@ int fate_main(int argc, char **argv)
     setview(0, 0, xdim - 1, ydim - 1);
     setbrightness(0, (unsigned char *)palette);
     fate_audio_init();
+    fate_text_init();
 
     /* No map argument: run the recovered Fate presentation cards and the
      * first-pass menu before entering the default START board. */
@@ -1731,6 +2562,8 @@ int fate_main(int argc, char **argv)
         fate_show_intro();
         if (!fate_menu(0))
         {
+            fate_text_shutdown();
+            fate_audio_shutdown();
             uninittimer();
             KB_Shutdown();
             uninitengine();
@@ -1740,6 +2573,8 @@ int fate_main(int argc, char **argv)
         strcpy(selection, "start");
         if (fate_select_map(selection, mapfile) < 0)
         {
+            fate_text_shutdown();
+            fate_audio_shutdown();
             uninittimer();
             KB_Shutdown();
             uninitengine();
@@ -1754,6 +2589,8 @@ int fate_main(int argc, char **argv)
 
     if (loadboard(mapfile, &px, &py, &pz, &pang, &psect) < 0)
     {
+        fate_text_shutdown();
+        fate_audio_shutdown();
         uninittimer();
         KB_Shutdown();
         uninitengine();
@@ -1766,6 +2603,13 @@ int fate_main(int argc, char **argv)
     f_horiz = 100;
     f_vz = 0;
     f_movecount = f_seqcount = f_eventcount = 0;
+    f_projectile_count = 0;
+    /* Exact initialized DATA bytes at DS:0x12d84: angle=1024, scale=1,
+     * limit=64, idle=1. These values matter even before the first move. */
+    f_wpn_bob_angle = 0x400;
+    f_wpn_bob_scale = 1;
+    f_wpn_bob_limit = 64;
+    f_wpn_idle = 1;
     f_hook_guard = f_hook_done = 0; f_hook_prev = 0;
     f_icon_left = f_icon_mid = f_icon_right = 0; f_use_held = 0;
     fate_init_board_sprites();
@@ -1785,6 +2629,9 @@ int fate_main(int argc, char **argv)
             if (fate_menu(1) == 0) break;            /* QUIT confirmed */
             lastmove = lastanim = totalclock;        /* do not replay paused time */
             f_wpn_tick = totalclock;
+            f_wpn_pending_action = 0;
+            f_primary_latched = KB_KeyPressed(sc_LeftControl);
+            f_secondary_latched = KB_KeyPressed(sc_LeftAlt);
             f_mouse_dx = 0;
             f_use_held = 1;                          /* swallow a held use key */
             continue;
@@ -1808,6 +2655,7 @@ int fate_main(int argc, char **argv)
         _idle(); /* Yield briefly and keep the SDL window responsive. */
     }
 
+    fate_text_shutdown();
     fate_audio_shutdown();
     uninittimer();
     KB_Shutdown();
