@@ -34,6 +34,47 @@ static const char fate_levels[FATE_NUMLEVELS][20] =
 
 static int  f_level = 7;               /* DS:0x7f87e, selected level index   */
 
+/* teleport_terminals[26][6] from Fate-RE's terminal_and_inventory_defaults.c.
+ * Each board has at most five terminals; x == -1 is the list sentinel.  These
+ * are world coordinates and destination angles, not approximate triggers. */
+typedef struct FateTeleportTerminal
+{
+    long x, y, destination_x, destination_y;
+    unsigned char level;
+    short entry;
+} FateTeleportTerminal;
+#define FATE_TERMINAL(x,y,dx,dy,level,angle) {x,y,dx,dy,level,angle}
+#define FATE_TERMINAL_END {-1,0,0,0,0,0}
+#define FATE_TERMINAL_EMPTY { FATE_TERMINAL_END }
+static const FateTeleportTerminal fate_teleport_terminals[26][6] =
+{
+    { FATE_TERMINAL(24704,20992,-25587,-1966,1,1583), FATE_TERMINAL_END },
+    { FATE_TERMINAL(-12158,2916,-3011,23545,2,4), FATE_TERMINAL_END },
+    { FATE_TERMINAL(109,26796,38589,19390,0,177), FATE_TERMINAL_END },
+    FATE_TERMINAL_EMPTY,
+    { FATE_TERMINAL(-3328,14336,-39680,6144,5,512), FATE_TERMINAL_END },
+    { FATE_TERMINAL(-40448,6144,-960,14336,4,512),
+      FATE_TERMINAL(30459,-22010,30459,-22010,5,100), FATE_TERMINAL_END },
+    { FATE_TERMINAL(-2176,2432,12576,38272,7,1052), FATE_TERMINAL_END },
+    { FATE_TERMINAL(12544,36736,-2176,896,6,1018),
+      FATE_TERMINAL(6080,26176,-14039,13239,4,880), FATE_TERMINAL_END },
+    FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY,
+    FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY,
+    FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY,
+    FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY,
+    FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY,
+    FATE_TERMINAL_EMPTY, FATE_TERMINAL_EMPTY,
+    { FATE_TERMINAL(28710,29546,-6408,17659,4,9), FATE_TERMINAL_END }
+};
+#undef FATE_TERMINAL
+#undef FATE_TERMINAL_END
+#undef FATE_TERMINAL_EMPTY
+
+/* Fate keeps collected key icons separately for each visited level. */
+static unsigned char f_level_icons[26][3];
+static int f_level_changed;
+static int f_terminal_special_message_shown;
+
 static int fate_stricmp(const char *a, const char *b)
 {
     for (;; a++, b++)
@@ -2435,10 +2476,186 @@ static void fate_collect_pickups(void)
     }
 }
 
+/* check_teleport_terminals.c: a terminal activates when both horizontal
+ * coordinate deltas are below 256. Fate first removes active projectiles,
+ * then waits until moving sprites and active sequences have settled. */
+static int fate_check_teleport_terminals(void)
+{
+    int slot;
+    const FateTeleportTerminal *terminal;
+    short projectile;
+    long dx, dy;
+    long spawn_x, spawn_y, spawn_z;
+    short spawn_angle, spawn_sector;
+    char mapfile[100];
+    long map_handle;
+    int old_level, new_level, sprite_index;
+
+    if (f_level < 0 || f_level >= 26) return 0;
+    for (slot = 0; slot < 5; ++slot)
+    {
+        terminal = &fate_teleport_terminals[f_level][slot];
+        if (terminal->x == -1) return 0;
+
+        dx = fate_abs_long_value((long)((unsigned long)terminal->x - (unsigned long)f_x));
+        dy = fate_abs_long_value((long)((unsigned long)terminal->y - (unsigned long)f_y));
+        if (dx >= 256 || dy >= 256) continue;
+
+        /* The original removes every outstanding projectile before testing
+         * moving/sequence blockers. Keep the two lists distinct in this port. */
+        while (f_projectile_count > 0)
+        {
+            projectile = f_projectile_list[f_projectile_count - 1];
+            if (projectile >= 0 && projectile < MAXSPRITES &&
+                sprite[projectile].statnum < MAXSTATUS)
+                fate_remove_sprite(projectile);
+            --f_projectile_count;
+        }
+
+        /* Fate-RE also checks float_sprite_count. NeuFate has no separate
+         * float-sprite list yet, so the port can currently test moving and
+         * active-sequence lists only. */
+        if (f_movecount + f_seqcount != 0) continue;
+
+        new_level = terminal->level;
+        if (new_level == f_level)
+        {
+            /* Fate level 5, terminal 1 invokes apply_terminal_special_case(),
+             * whose body is not recovered as C yet. Do not invent its effect. */
+            if (f_level == 5 && slot == 1 && !f_terminal_special_message_shown)
+            {
+                strncpy(f_msg, "SPECIAL TERMINAL EFFECT NOT PORTED", sizeof(f_msg)-1);
+                f_msg[sizeof(f_msg)-1] = 0;
+                f_msg_until = totalclock + 360;
+                f_terminal_special_message_shown = 1;
+            }
+            continue;
+        }
+        if (new_level < 0 || new_level >= 26) continue;
+
+        old_level = f_level;
+        strcpy(mapfile, fate_levels[new_level]);
+        strcat(mapfile, ".map");
+        spawn_x = spawn_y = spawn_z = 0;
+        spawn_angle = spawn_sector = 0;
+        map_handle = kopen4load(mapfile, 0);
+        if (map_handle == -1)
+        {
+            /* The supplied demo archive omits several full-game boards. A
+             * missing destination must not discard the currently loaded map. */
+            strncpy(f_msg, "DESTINATION LEVEL IS NOT INCLUDED", sizeof(f_msg)-1);
+            f_msg[sizeof(f_msg)-1] = 0;
+            f_msg_until = totalclock + 360;
+            return 0;
+        }
+        kclose(map_handle);
+
+        /* initialize_destination() clears the old board's per-sprite tags
+         * before loading so freed sprite slots cannot retain stale state. */
+        for (sprite_index = 0; sprite_index < MAXSPRITES; ++sprite_index)
+        {
+            sprite[sprite_index].lotag = 0;
+            sprite[sprite_index].hitag = 0;
+            sprite[sprite_index].extra = 0;
+        }
+        if (loadboard(mapfile, &spawn_x, &spawn_y, &spawn_z,
+                      &spawn_angle, &spawn_sector) < 0)
+        {
+            /* A preflight open should make this exceptional. Do not select the
+             * destination index unless loadboard actually completes. */
+            strncpy(f_msg, "COULD NOT LOAD DESTINATION LEVEL", sizeof(f_msg)-1);
+            f_msg[sizeof(f_msg)-1] = 0;
+            f_msg_until = totalclock + 360;
+            return 0;
+        }
+
+        /* initialize_destination(-1, destination_x, destination_y, entry,
+         * modified) loads the board, then replaces its origin when both X/Y
+         * are non-zero. Preserve the board's default spawn as a safety fallback. */
+        if (terminal->destination_x != 0 && terminal->destination_y != 0)
+        {
+            f_x = terminal->destination_x;
+            f_y = terminal->destination_y;
+            f_ang = terminal->entry & 2047;
+            f_sect = -1;
+            updatesector(f_x, f_y, &f_sect);
+            if (f_sect < 0)
+            {
+                f_x = spawn_x; f_y = spawn_y; f_ang = spawn_angle; f_sect = spawn_sector;
+            }
+        }
+        else
+        {
+            f_x = spawn_x; f_y = spawn_y; f_ang = spawn_angle; f_sect = spawn_sector;
+        }
+        if (f_sect < 0 || f_sect >= numsectors)
+        {
+            /* loadboard supplied a valid spawn on success; this is defensive. */
+            f_sect = spawn_sector;
+            f_x = spawn_x; f_y = spawn_y; f_ang = spawn_angle;
+        }
+        if (f_sect < 0 || f_sect >= numsectors)
+        {
+            f_msg[0] = 0;
+            return 0;
+        }
+        f_z = sector[f_sect].floorz - 8192;
+        f_vz = 0;
+
+        /* Persist keys per board, but keep health, armor, weapon stocks and
+         * unlocked weapons across the transition, as the original does. */
+        f_level_icons[old_level][0] = (unsigned char)(f_icon_left != 0);
+        f_level_icons[old_level][1] = (unsigned char)(f_icon_mid != 0);
+        f_level_icons[old_level][2] = (unsigned char)(f_icon_right != 0);
+        f_icon_left = f_level_icons[new_level][0];
+        f_icon_mid = f_level_icons[new_level][1];
+        f_icon_right = f_level_icons[new_level][2];
+        f_level = new_level;
+
+        /* Rebuild all board-owned lists and registrations; inventory/status
+         * state is intentionally not reset. */
+        f_movecount = 0;
+        f_seqcount = 0;
+        f_eventcount = 0;
+        f_projectile_count = 0;
+        fate_init_board_sprites();
+        fate_register_doors();
+        f_hook_guard = f_hook_done = 0;
+        f_hook_prev = 0;
+
+        /* Drop stale movement and attack input at a map boundary. */
+        f_kb_fwd = f_kb_str = f_kb_turn = 0;
+        f_in_fwd = f_in_str = f_in_turn = 0;
+        f_turn_idx = 0;
+        memset(f_turn_ring, 0, sizeof(f_turn_ring));
+        f_mouse_dx = 0;
+        f_use_held = 0;
+        f_wpn_state = 0;
+        f_wpn_pending_action = 0;
+        f_primary_latched = f_secondary_latched = 0;
+        f_wpn_requested_weapon = f_selected_weapon;
+        f_wpn_tick = totalclock;
+        f_wpn_displayed_weapon = f_selected_weapon;
+        if (f_selected_weapon > 0 && f_selected_weapon < 4)
+            f_wpn_tile = fate_weapon_animations[f_selected_weapon].ready_tile;
+        else
+            f_wpn_tile = 0;
+        /* A new board starts with the original centered/idle weapon bob state. */
+        f_wpn_bob_angle = 0x400;
+        f_wpn_bob_scale = 1;
+        f_wpn_bob_limit = 64;
+        f_wpn_idle = 1;
+        f_level_changed = 1;
+        return 1;
+    }
+    return 0;
+}
+
 static void fate_tick(void)
 {
     fate_collect_input();
     fate_player_motion();
+    if (fate_check_teleport_terminals()) return;
     fate_collect_pickups();
     fate_weapon_collect_input();
     fate_update_weapon_bob();
@@ -2604,6 +2821,7 @@ int fate_main(int argc, char **argv)
     f_vz = 0;
     f_movecount = f_seqcount = f_eventcount = 0;
     f_projectile_count = 0;
+    f_level_changed = 0;
     /* Exact initialized DATA bytes at DS:0x12d84: angle=1024, scale=1,
      * limit=64, idle=1. These values matter even before the first move. */
     f_wpn_bob_angle = 0x400;
@@ -2645,6 +2863,13 @@ int fate_main(int argc, char **argv)
         {
             lastmove += 3;
             fate_tick();
+            if (f_level_changed)
+            {
+                strcpy(selection, fate_levels[f_level]);
+                f_level_changed = 0;
+                lastmove = lastanim = totalclock;
+                break;
+            }
         }
         while (totalclock - lastanim >= 12)         /* 10 Hz object animation */
         {
