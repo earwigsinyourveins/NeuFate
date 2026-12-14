@@ -6,6 +6,28 @@ src=(repo/'Game/src/fate.c').read_text()
 start=src.index('typedef struct FateTeleportTerminal')
 end=src.index('static int fate_stricmp', start)
 table=src[start:end]
+# Also extract the map-path resolver used by the terminal loader.
+rstart=src.index('static int fate_try_map_path')
+rbrace=src.index('{', rstart)
+rdepth=0
+rend=None
+for i in range(rbrace,len(src)):
+    if src[i]=='{': rdepth+=1
+    elif src[i]=='}':
+        rdepth-=1
+        if rdepth==0:
+            # include the immediately following resolver definition too
+            next_start=src.index('static int fate_resolve_map_file', i)
+            next_brace=src.index('{', next_start)
+            depth2=0
+            for j in range(next_brace,len(src)):
+                if src[j]=='{': depth2+=1
+                elif src[j]=='}':
+                    depth2-=1
+                    if depth2==0:
+                        resolver=src[rstart:j+1]
+                        break
+            break
 # Extract helper function using brace matching
 start=src.index('static int fate_check_teleport_terminals(void)')
 brace=src.index('{',start)
@@ -33,6 +55,8 @@ int numsectors=1;
 long totalclock=1000;
 static const char fate_levels[27][20] = {"nukeland","v15","security","alter","power","power2","basment","start","tst08","tst09","tst10","tst11","tst12","tst13","tst14","tst15","tst16","tst17","tst18","tst19","tst20","tst21","tst22","tst23","tst24","doors","TERM"};
 static int f_level=7, f_level_changed=0, f_terminal_special_message_shown=0;
+static short f_previous_sector=-1;
+char game_dir[512] = "";
 static unsigned char f_level_icons[26][3];
 static int f_movecount=0, f_seqcount=0, f_projectile_count=0, f_eventcount=0;
 static short f_projectile_list[513];
@@ -46,7 +70,11 @@ static long f_turn_ring[17]; static int f_turn_idx=2;
 static long f_mouse_dx=12; static int f_use_held=1;
 static int f_wpn_state=4,f_wpn_pending_action=1,f_wpn_tick=0,f_wpn_displayed_weapon=1,f_selected_weapon=1,f_wpn_tile=100;
 static int f_primary_latched=0,f_secondary_latched=0,f_wpn_requested_weapon=1;
-static short f_wpn_bob_phase=0,f_wpn_bob_strength=2,f_wpn_bob_x=1,f_wpn_bob_y=1;
+static long f_wpn_bob_angle=0x400,f_wpn_bob_scale=1,f_wpn_bob_limit=64;
+static unsigned char f_wpn_idle=1;
+static short f_vertical_timer=0;
+static long f_vertical_until=0,f_entry_hit_x=0,f_entry_hit_y=0;
+static short f_defer_mode_change=0,f_force_attack_frame=0;
 static int f_hook_guard=1,f_hook_done=1; static short f_hook_prev=1;
 struct Wpn { short base_tile,ready_tile; };
 static const struct Wpn fate_weapon_animations[4]={{0,0},{1033,1035},{1021,1024},{1067,1069}};
@@ -54,6 +82,8 @@ static void fate_remove_sprite(short p) { sprite[p].statnum=MAXSTATUS; }
 static long fate_abs_long_value(long x){return x<0?-x:x;}
 static void fate_init_board_sprites(void){}
 static void fate_register_doors(void){}
+static void fate_actor_load_board(int level){(void)level;}
+static void fate_init_crushers(void){}
 static int load_result=0, map_open_result=1;
 static long kopen4load(const char *n,int grp){(void)n;(void)grp;return map_open_result;}
 static void kclose(long h){(void)h;}
@@ -62,7 +92,7 @@ static int loadboard(const char *n,long *x,long *y,long *z,short *a,short *s){
 }
 static void updatesector(long x,long y,short *s){(void)x;(void)y;*s=0;}
 '''
-harness += table + '\n' + func + r'''
+harness += table + '\n' + resolver + '\n' + func + r'''
 #define CHECK(x,msg) do { if(!(x)){fprintf(stderr,"FAIL: %s\n",msg);return 1;} } while(0)
 int main(void){
     /* START -> BASMENT, exact coordinates, angle and per-level key persistence. */

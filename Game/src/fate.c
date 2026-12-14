@@ -33,6 +33,9 @@ static const char fate_levels[FATE_NUMLEVELS][20] =
 };
 
 static int  f_level = 7;               /* DS:0x7f87e, selected level index   */
+/* Fate-RE marks a board modified when it is left and subsequently loads its
+ * saved .MOD map on return.  These flags live for the current game session. */
+static unsigned char f_level_modified[26];
 
 /* teleport_terminals[26][6] from Fate-RE's terminal_and_inventory_defaults.c.
  * Each board has at most five terminals; x == -1 is the list sentinel.  These
@@ -74,6 +77,15 @@ static const FateTeleportTerminal fate_teleport_terminals[26][6] =
 static unsigned char f_level_icons[26][3];
 static int f_level_changed;
 static int f_terminal_special_message_shown;
+/* F1 diagnostics: 0=not at a terminal, 1=waiting for moving/sequence lists,
+ * 2=destination unavailable, 3=board load failed, 4=transition succeeded,
+ * 5=same-level special terminal (not reconstructed yet). */
+static short f_terminal_diag_state;
+static short f_terminal_diag_slot = -1;
+static short f_terminal_diag_level = -1;
+static short f_terminal_diag_from = -1;
+static long f_terminal_diag_x, f_terminal_diag_y;
+static long f_terminal_diag_dest_x, f_terminal_diag_dest_y;
 
 static int fate_stricmp(const char *a, const char *b)
 {
@@ -105,6 +117,105 @@ int fate_select_map(const char *name, char *filename)
     return -1;
 }
 
+/* Resolve loose map files from either the launch directory or the selected
+ * game directory. loadboard() itself calls kopen4load(), not TCkopen4load(),
+ * so the resolved path must include game_dir explicitly when it is set. */
+extern char game_dir[512];
+static int fate_try_map_path(const char *candidate, char *resolved, size_t capacity)
+{
+    long handle;
+    size_t n;
+    if (!candidate || !candidate[0]) return 0;
+    n = strlen(candidate);
+    if (n + 1 > capacity) return 0;
+    handle = kopen4load(candidate, 0);
+    if (handle < 0) return 0;
+    kclose(handle);
+    memcpy(resolved, candidate, n + 1);
+    return 1;
+}
+
+static int fate_resolve_map_file(const char *filename, char *resolved, size_t capacity)
+{
+    char candidate[640];
+    size_t n, g;
+    if (!filename || !filename[0] || !resolved || capacity == 0) return 0;
+    n = strlen(filename);
+    if (n + 1 > capacity || n + 5 >= sizeof(candidate)) return 0;
+
+    if (fate_try_map_path(filename, resolved, capacity)) return 1;
+
+    strcpy(candidate, "bin/");
+    strcat(candidate, filename);
+    if (fate_try_map_path(candidate, resolved, capacity)) return 1;
+
+    g = strlen(game_dir);
+    if (g > 0 && g + n + 2 < sizeof(candidate))
+    {
+        strcpy(candidate, game_dir);
+        if (candidate[g - 1] != '/' && candidate[g - 1] != '\\') strcat(candidate, "\\");
+        strcat(candidate, filename);
+        if (fate_try_map_path(candidate, resolved, capacity)) return 1;
+
+        if (g + n + 6 < sizeof(candidate))
+        {
+            strcpy(candidate, game_dir);
+            if (candidate[g - 1] != '/' && candidate[g - 1] != '\\') strcat(candidate, "\\");
+            strcat(candidate, "bin\\");
+            strcat(candidate, filename);
+            if (fate_try_map_path(candidate, resolved, capacity)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Construct the per-level filename used by Fate's gameplay_update path.
+ * An unmodified board is loaded from its original .MAP.  Once it has been
+ * left, the board is saved beside that source as .MOD and every later visit
+ * must load that file instead.  If the original is only in a GRP, the
+ * resolved input name still gives us a writable loose-file name. */
+static int fate_level_map_filename(int level, int modified, int require_exists,
+                                   char *out, size_t capacity)
+{
+    char base[96], base_path[128], candidate[128], found[128];
+    char *dot, *slash1, *slash2, *slash;
+    size_t n;
+    if (level < 0 || level >= 26 || !out || capacity == 0) return 0;
+    sprintf(base, "%s.map", fate_levels[level]);
+    if (fate_resolve_map_file(base, base_path, sizeof(base_path)))
+    {
+        strcpy(candidate, base_path);
+        if (modified)
+        {
+            dot = strrchr(candidate, '.');
+            slash1 = strrchr(candidate, '/');
+            slash2 = strrchr(candidate, '\\');
+            slash = slash1;
+            if (slash2 && (!slash || slash2 > slash)) slash = slash2;
+            if (!dot || (slash && dot < slash)) dot = candidate + strlen(candidate);
+            n = (size_t)(dot - candidate);
+            if (n + 5 >= sizeof(candidate)) return 0;
+            candidate[n] = 0;
+            strcat(candidate, ".MOD");
+        }
+    }
+    else
+    {
+        if (!modified) return 0;
+        sprintf(candidate, "%s.MOD", fate_levels[level]);
+    }
+    if (strlen(candidate) + 1 > capacity) return 0;
+    if (require_exists)
+    {
+        if (!fate_resolve_map_file(candidate, found, sizeof(found))) return 0;
+        if (strlen(found) + 1 > capacity) return 0;
+        strcpy(out, found);
+    }
+    else
+        strcpy(out, candidate);
+    return 1;
+}
+
 /* ------------------------------------------------------------------------ */
 /*  C runtime rand()  (Watcom 10.5 CLIB3R rand.obj; verified against the     */
 /*  "rand" values recorded in Fate-RE tools/data/start-door-hitscan.json:    */
@@ -117,6 +228,144 @@ static int fate_rand(void)
     return (int)((f_seed >> 16) & 0x7fff);
 }
 
+
+/* Exact DATA table at FATE.EXE linear address 0x82c07, 129 records with a
+ * 31-byte stride. Each pair is {icon_key, sprite_type}; the omitted record
+ * payload is unused by lookup_record_value(). Source EXE SHA-256:
+ * 61df230ffb83629764f8c2656f068c6fbcfa17d5180eafb660504b6069a0906f. */
+typedef struct { short icon_key, sprite_type; } FateRecordLookup;
+static const FateRecordLookup f_record_lookup[129] = {
+    {0, 0},
+    {601, 601},
+    {602, 602},
+    {968, 0},
+    {347, 392},
+    {348, 0},
+    {349, 0},
+    {350, 0},
+    {351, 0},
+    {352, 0},
+    {353, 0},
+    {354, 0},
+    {604, 604},
+    {610, 610},
+    {394, 394},
+    {396, 396},
+    {395, 395},
+    {399, 399},
+    {402, 402},
+    {401, 401},
+    {440, 441},
+    {387, 387},
+    {595, 595},
+    {574, 574},
+    {442, 442},
+    {458, 458},
+    {474, 474},
+    {490, 490},
+    {511, 511},
+    {527, 527},
+    {1305, 0},
+    {812, 0},
+    {816, 0},
+    {820, 0},
+    {823, 0},
+    {548, 548},
+    {574, 0},
+    {564, 0},
+    {507, 507},
+    {508, 508},
+    {509, 509},
+    {854, 0},
+    {851, 0},
+    {848, 0},
+    {509, 0},
+    {507, 0},
+    {508, 0},
+    {590, 0},
+    {589, 0},
+    {603, 0},
+    {586, 0},
+    {578, 0},
+    {883, 0},
+    {942, 0},
+    {945, 0},
+    {948, 0},
+    {951, 0},
+    {954, 0},
+    {947, 0},
+    {1003, 0},
+    {1006, 0},
+    {1007, 0},
+    {1001, 0},
+    {1002, 0},
+    {998, 0},
+    {999, 0},
+    {647, 643},
+    {655, 645},
+    {663, 644},
+    {646, 646},
+    {613, 671},
+    {355, 0},
+    {608, 0},
+    {638, 0},
+    {1209, 0},
+    {813, 0},
+    {817, 0},
+    {821, 0},
+    {824, 0},
+    {1221, 0},
+    {1225, 0},
+    {1229, 0},
+    {1239, 0},
+    {364, 0},
+    {365, 0},
+    {366, 0},
+    {367, 0},
+    {368, 0},
+    {2286, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0},
+    {0, 0}
+};
+
 /* ------------------------------------------------------------------------ */
 /*  Game state                                                               */
 /* ------------------------------------------------------------------------ */
@@ -124,24 +373,68 @@ static long  f_x, f_y, f_z;            /* player eye position                */
 static short f_ang, f_sect;
 static long  f_horiz = 100;
 static long  f_vz;                     /* vertical velocity (DS motion_state_62f4c) */
+static short f_vertical_timer;         /* DS vertical_timer[0], eye-height bias */
+static short f_vertical_water_timer;   /* DS vertical_water_timer[0], 120 Hz cadence */
+static long  f_vertical_until;         /* DS vertical_until[0], deferred vertical impulse */
+static short f_defer_mode_change;      /* DS entry_defer_mode_change[0] */
+static short f_force_attack_frame;     /* DS entry_force_attack_frame[0] */
+static long  f_entry_hit_x, f_entry_hit_y; /* DS entry_hit_x/y[0], decaying impulse */
 /* Player status shown on the HUD (status_panel.asm).  Initial values from
  * board_setup.asm (health 0x3e8 tenths) and actor_initial_state.asm (primary
  * inventory counts at DS:0x2277 = 1,1,0,...; selected weapon DS:0x2be2 = 0). */
-static long  f_health_tenths = 1000;   /* DS:0x6319c, shown /10, cap 1000 */
+static long  f_health_tenths = 1000;   /* DS:0x6319c; initial 1000, heal cap 999 */
+static int   f_player_dead;
+static int   f_god_mode;             /* F8: toggles Fate invulnerability */
 static long  f_armor_tenths  = 0;      /* DS:0x2263,  shown /10           */
 static short f_effect_count  = 0;      /* DS:0x225d  (top-left number)    */
 static short f_selected_weapon = 0;    /* DS:0x2be2: active weapon slot       */
 static short f_weapon_stock[8] = { 1, 1, 0, 0, 0, 0, 0, 0 };   /* primary ammo */
 static short f_weapon_alt_stock[8] = { 1, 1, 0, 0, 0, 0, 0, 0 }; /* alternate */
-/* Inventory-side weapon state used by sprite_interaction.c.  The 6x6 item
- * grid is intentionally not fabricated: its 129-entry icon/type lookup data
- * is not yet available in this port. */
-/* actor_initial_state.asm: availability table is {1,0,0,0,0,0,0,0};
- * the next two tables are the separate primary/alternate stock arrays. */
+/* Inventory grid and weapon-slot state from sprite_interaction.c.
+ * The 129 original {icon_key,sprite_type} records are embedded below from the
+ * hash-verified demo executable; this avoids inventing item IDs or relying on
+ * DOS segmented memory at runtime. */
+static short f_inventory_grid[6][6];
 static short f_item_enabled[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+/* DOS inventory panel state: Return toggles cursor_mode; the original panel
+ * is mouse-driven and keeps one held item while dragging between cells. */
+static short f_inventory_open;
+static short f_inventory_cursor_x = 99, f_inventory_cursor_y = 46;
+static short f_inventory_held_item;
+static short f_inventory_mouse_latched;
+static long f_inventory_mouse_frac_x, f_inventory_mouse_frac_y;
 static short f_selected_inventory_slot;
 static short f_interaction_state[16];
 static short f_status_flag;
+
+/* record_lookups.c: first matching icon key wins, including records whose
+ * sprite_type is zero. The original reports an error and returns -1 when no
+ * key exists; the port stores that -1 value just as the caller does. */
+static short fate_lookup_record_value(short key)
+{
+    int i;
+    for (i = 0; i < 129; ++i)
+        if (f_record_lookup[i].icon_key == key)
+            return f_record_lookup[i].sprite_type;
+    return -1;
+}
+
+/* sprite_interaction.c scans the 6x6 grid row-major. A full grid does not
+ * consume the world sprite. */
+static int fate_inventory_store_item(short icon_key)
+{
+    int row, col;
+    short item = fate_lookup_record_value(icon_key);
+    for (row = 0; row < 6; ++row)
+        for (col = 0; col < 6; ++col)
+            if (f_inventory_grid[row][col] == 0)
+            {
+                f_inventory_grid[row][col] = item;
+                return 1;
+            }
+    return 0;
+}
+
 
 static int   f_wpn_state;              /* 0 idle, 1 lowering, 2 start raise, 3 raising, 4 firing */
 static int   f_wpn_tile;               /* current ART tile                    */
@@ -173,6 +466,17 @@ static short f_door_ids[FATE_MAXDOORS + 1];
 static short f_door_active[FATE_MAXDOORS + 1];
 static long  f_door_x[FATE_MAXDOORS + 1], f_door_y[FATE_MAXDOORS + 1];
 static short f_door_count;
+/* Fate-RE stores each board's registered door active bits in
+ * level_sector_ids[board][slot].active.  Keep the same state per board. */
+static unsigned char f_level_door_state_valid[26];
+static short f_level_door_count[26];
+static short f_level_door_ids[26][FATE_MAXDOORS + 1];
+static short f_level_door_active[26][FATE_MAXDOORS + 1];
+/* Sliding-door centers are calculated once from the original MAP.  Fate-RE
+ * keeps level_sector_x[] across MOD reloads; recalculating from the moved
+ * wall positions makes a returning sliding door close at the wrong place. */
+static long f_level_door_x[26][FATE_MAXDOORS + 1];
+static long f_level_door_y[26][FATE_MAXDOORS + 1];
 
 /* Build-style sector/wall animations (animation.c / advance_animation.c) */
 #define FATE_MAXANIM 512
@@ -187,6 +491,20 @@ static int   f_use_held;
 
 static short f_movelist[FATE_MAXMOVING + 1];  static short f_movecount;
 static short f_projectile_list[513];          static short f_projectile_count;
+static short f_alt_fire, f_player_action;   /* actor system inputs (fate_actor.inc) */
+static void fate_actor_blast_kill(short s);
+static int  fate_apply_projectile_hit(short target, short projectile);
+static int  fate_actor_projectile_hits_player(short n);
+static int  fate_actor_near_position(long x, long y, int board);
+static void fate_init_crushers(void);
+static void fate_update_crushers(void);
+static void fate_crusher_toggle_sector(short sector_index);
+static void fate_crusher_on_sector_entry(short sector_index);
+static void fate_update_sector_triggers(void);
+static short f_previous_sector = -1;
+static short f_directional_view_count;
+static short f_directional_view_base = -1;
+static short f_directional_view_selected = -1;
 /* Exact Fate globals from FATE.EXE DS:12d84..12d90. The updater at 0x37ee0
  * advances angle by scale*limit and reflects at 0/2048; the renderer consumes
  * angle and scale directly. Initial DATA values are 1024, 1, 64, 1. */
@@ -703,6 +1021,9 @@ static void fate_melee(void)
     long vx, vy, vz;
     int mode = f_selected_weapon & 7;       /* Fate melee_mode carries selected slot */
 
+    f_alt_fire = 1;          /* alternate_fire_requested: lets actors take the hit */
+    f_player_action = 1;     /* nearby actors hear the swing (player_action) [ASSUMED] */
+
     vx = sintable[(f_ang + 512) & 2047] >> 5;
     vy = sintable[f_ang & 2047] >> 5;
     vz = (100 - f_horiz) << 6;
@@ -779,18 +1100,111 @@ static long fate_abs_long_value(long value)
     return value < 0 ? (long)(0UL - (unsigned long)value) : value;
 }
 
-/* The recovered sprite_blast.c damages the player by 400 tenths when the
- * blast source is within a 1024-unit axis-aligned radius.  Its additional
- * impulses to tag-100/101 actors are deferred with the actor subsystem. */
+/* adjust_player_status.c: positive status changes are capped at 999 tenths;
+ * the board's initial value is 1000. A depleted player is not revived by a
+ * pickup. The original also updates its status message/sprite; those actor
+ * presentation hooks are not available in the single-player port yet. */
+static void fate_heal_player(long amount)
+{
+    if (f_health_tenths <= 0) return;
+    f_health_tenths += amount;
+    if (f_health_tenths > 999) f_health_tenths = 999;
+}
+
+/* adjust_status_value.c: the damage/armor rule used by blasts and actor
+ * attacks.  Difficulty divides the change (4 easy, 2 normal, 1 hard; the
+ * demo's default is 2, mainmenu.c).  A health of -1 marks a dead player.
+ * While armor remains, half of a (scaled) hit comes off each of armor and
+ * health.  Health is capped at 1000.  The view kick the original schedules
+ * for each hit (schedule_crush_view_kick) is not ported. */
+static short f_difficulty_divisor = 2;
+
+static void fate_adjust_status_value(short delta)
+{
+    int scaled;
+    /* Fate refuses every later status adjustment once the player's status is
+     * depleted.  The original stores -1 (not zero) as its dead sentinel. */
+    if (f_player_dead || f_health_tenths <= 0)
+    {
+        f_health_tenths = -1;
+        f_player_dead = 1;
+        return;
+    }
+    /* God mode suppresses incoming status damage at the shared status
+     * adjustment point. This covers actor attacks, projectiles, blasts and
+     * crusher damage while leaving pickups/healing and knockback untouched. */
+    if (delta < 0 && f_god_mode) return;
+    if (f_difficulty_divisor < 1) f_difficulty_divisor = 1;
+    scaled = (int)delta / (int)f_difficulty_divisor;
+    if (f_armor_tenths > 0 && (short)scaled < 0)
+    {
+        int half = ((short)scaled) >> 1;
+        f_health_tenths += half;
+        f_armor_tenths = (short)(f_armor_tenths + half);
+        if (f_armor_tenths < 0) f_armor_tenths = 0;
+    }
+    else
+        f_health_tenths += (short)scaled;
+    if (f_health_tenths > 1000) f_health_tenths = 1000;
+    if (f_health_tenths <= 0)
+    {
+        f_health_tenths = -1;
+        f_player_dead = 1;
+    }
+}
+
+static void fate_toggle_god_mode(void)
+{
+    f_god_mode = !f_god_mode;
+    strcpy(f_msg, f_god_mode ? "GOD MODE ON" : "GOD MODE OFF");
+    f_msg_until = totalclock + 360;
+}
+
+/* sprite_blast.c: a blast hurts the player inside a 1024-unit axis-aligned
+ * box and throws every status-0 sprite tagged 100/101 in the same box.
+ * The recovered float constants are 1024.0 (horizontal), 1248576.0
+ * (vertical), 3.0 (limit) and -400.0 (vertical velocity). */
 static void fate_apply_sprite_blast(short source)
 {
     long dx = fate_wrap_sub(f_x, sprite[source].x);
     long dy = fate_wrap_sub(f_y, sprite[source].y);
+    short i, next;
+
     if (fate_abs_long_value(dx) < 1024 && fate_abs_long_value(dy) < 1024)
     {
-        f_health_tenths -= 400;
-        if (f_health_tenths < 0) f_health_tenths = 0;
+        fate_adjust_status_value(-400);
         fate_sound(15 + (fate_rand() & 1), 0, 0, 0);
+    }
+    for (i = headspritestat[0]; i >= 0; i = next)
+    {
+        long tx, ty;
+        next = nextspritestat[i];            /* read before any status change */
+        tx = fate_wrap_sub(sprite[i].x, sprite[source].x);
+        ty = fate_wrap_sub(sprite[i].y, sprite[source].y);
+        if (fate_abs_long_value(tx) < 1024 && fate_abs_long_value(ty) < 1024)
+        {
+            int tag = sprite[i].lotag & 255;
+            if (tag == 100 || tag == 101)
+            {
+                long d = ksqrt(tx * tx + ty * ty);
+                float hf, vf;
+                long double vx, vy;
+                if (d < 1) d = 1;
+                hf = 1024.0f / (float)d;
+                vf = 1248576.0f / (float)(d * d);
+                if (vf > 3.0f) vf = 3.0f;
+                vx = (long double)tx * hf * vf;      /* x87 extended product, */
+                vy = (long double)ty * hf * vf;      /* truncated toward zero */
+                sprite[i].xvel = (short)(long)vx;
+                sprite[i].yvel = (short)(long)vy;
+                sprite[i].zvel = (short)(long)((long double)vf * -400.0f);
+                fate_start_sequence(i);
+                fate_actor_blast_kill(i);
+                fate_add_listed(i);
+            }
+            if (sprite[i].picnum == 0x154)
+                fate_start_sequence(i);          /* in range, no impulse */
+        }
     }
 }
 
@@ -818,7 +1232,7 @@ static void fate_move_sprites(void)
         spritetype *sp = &sprite[s];
         long height, ret, hit = 0, florhitval = 0, savedz;
         long ceilz, ceilhit, florz, florhit;
-        short sect, savedcstat, removed = 0;
+        short sect, savedcstat;
 
         height = (sp->cstat & 128) ? (tilesizy[sp->picnum] * sp->yrepeat * 2) : 0;
 
@@ -830,7 +1244,7 @@ static void fate_move_sprites(void)
             ret = clipmove(&x, &y, &z, &sect,
                            ((long)sp->xvel << 9) * FATE_TPS,
                            ((long)sp->yvel << 9) * FATE_TPS,
-                           sp->xrepeat << 1, height, height, FATE_CLIP);
+                           sp->clipdist << 1, height, height, FATE_CLIP);
             sp->x = x; sp->y = y; sp->z = z;
         }
         if (ret)
@@ -863,7 +1277,7 @@ static void fate_move_sprites(void)
             savedcstat = sp->cstat;
             sp->cstat &= ~1;
             getzrange(sp->x, sp->y, sp->z, sp->sectnum, &ceilz, &ceilhit,
-                      &florz, &florhit, sp->xrepeat << 1, FATE_CLIP);
+                      &florz, &florhit, sp->clipdist << 1, FATE_CLIP);
             sp->cstat = savedcstat;
             florhitval = florhit;
             if ((long)sp->zvel * FATE_TPS > florz - height - sp->z)
@@ -888,10 +1302,7 @@ static void fate_move_sprites(void)
                         if ((sp->lotag & 0xff00) != 0 || az <= FATE_TPS * 65)
                         {
                             if (sp->extra & 0x8000)
-                            {
                                 fate_remove_sprite(s);
-                                removed = 1;
-                            }
                             else
                             {
                                 sp->xvel = sp->yvel = sp->zvel = 0;
@@ -899,7 +1310,6 @@ static void fate_move_sprites(void)
                                 sp->extra &= ~0x4000;
                                 f_movelist[i] = f_movelist[f_movecount];
                                 f_movecount--;
-                                removed = 1;
                                 fate_start_sequence(s);
                             }
                         }
@@ -909,22 +1319,23 @@ static void fate_move_sprites(void)
         }
         (void)savedz; (void)ceilz; (void)ceilhit;
 
-        if (hit && !removed && (sp->hitag & 0x200))
+        /* The event and impact checks run even after a removal, as in
+         * moving_sprite_physics.c. */
+        if (hit && (sp->hitag & 0x200))
             fate_append_event(s, (unsigned short)hit);
 
-        if (hit && !removed &&
+        if (hit &&
             (sp->picnum == 0x23e || sp->picnum == 0x262 || sp->picnum == 0x353))
         {
             if ((unsigned long)hit < 0x8000UL) sp->extra |= 0x2000;
             fate_start_sequence(s);
             fate_apply_sprite_blast(s);
             fate_unlist_moving_sprite(s);
-            removed = 1;
         }
 
-        if (!removed) i++;
-        /* when an entry was swapped out, the swapped-in sprite is processed
-         * at index i on the next loop turn, as Fate's list compaction does */
+        /* Removal swaps the tail into slot i, but the loop still advances,
+         * so the swapped-in sprite waits until the next update. */
+        i++;
     }
 }
 
@@ -1010,6 +1421,21 @@ static void fate_register_doors(void)
         { sx += wall[w].x; sy += wall[w].y; }
         f_door_x[f_door_count] = n ? sx / n : 0;
         f_door_y[f_door_count] = n ? sy / n : 0;
+    }
+    /* Restore the active bits by sector identity, not merely by array index.
+     * This is the port equivalent of Fate-RE's per-board level_sector_ids. */
+    if (f_level >= 0 && f_level < 26 && f_level_door_state_valid[f_level])
+    {
+        short i, j;
+        for (i = 1; i <= f_door_count; ++i)
+            for (j = 1; j <= f_level_door_count[f_level]; ++j)
+                if (f_door_ids[i] == f_level_door_ids[f_level][j])
+                {
+                    f_door_active[i] = f_level_door_active[f_level][j];
+                    f_door_x[i] = f_level_door_x[f_level][j];
+                    f_door_y[i] = f_level_door_y[f_level][j];
+                    break;
+                }
     }
 }
 
@@ -1227,9 +1653,9 @@ static void fate_activate_sector(short sec)
         fate_door_wall(sec, idx, cx, cy);
 }
 
-/* gameplay_update.asm: doors with hitag 1 open when the player is within 1500
- * units of the sector centre and close again once they leave.  (Actors also
- * trigger them in the original; the actor system is not ported.) */
+/* gameplay_update.c: hitag-1 doors open when the player OR any live actor
+ * on this board is within 1500 units of the registered sector centre, and
+ * close again once all of them leave. */
 static void fate_update_doors(void)
 {
     int i;
@@ -1242,27 +1668,38 @@ static void fate_update_doors(void)
         if (dx < 0) dx = -dx;
         if (dy < 0) dy = -dy;
         if (dx < 0x5dc && dy < 0x5dc) near_ = 1;
+        if (!near_ && fate_actor_near_position(f_door_x[i], f_door_y[i], f_level))
+            near_ = 1;
         if (near_) { if (f_door_active[i] == 0) fate_activate_sector(s); }
         else if (f_door_active[i] == 1) fate_activate_sector(s);
     }
 }
 
-/* dispatch_hit_event.asm: a switch fires every sector with matching hitag and
- * starts the sequence of every sprite with that hitag.
- * [ASSUMED] classify_sector_hit()/handle_board_hit() (level scripts) are
- * not recovered; every match is treated as a plain activation. */
+/* dispatch_hit_event.c: sector hitags compare as full 16-bit values; sprite
+ * hitags compare by low byte. Fate-RE routes classified crusher sectors to
+ * trigger_tagged_crushers(); this port uses the 100..114 lotag family as the
+ * current classifier and still lacks the complete board-specific router. */
 static void fate_dispatch_hit(int hit)
 {
     short i;
+    /* dispatch_hit_event.c compares the complete 16-bit sector hitag.
+     * Only the sprite hit list uses a low-byte comparison. */
     for (i = 0; i < numsectors; i++)
-        if (sector[i].hitag == hit) fate_activate_sector(i);
+        if (sector[i].hitag == hit)
+        {
+            if (sector[i].lotag >= 100 && sector[i].lotag <= 114)
+                fate_crusher_toggle_sector(i); /* trigger_tagged_crushers.c */
+            else
+                fate_activate_sector(i);
+        }
     for (i = 0; i < MAXSPRITES; i++)
-        if (sprite[i].statnum < MAXSTATUS && (sprite[i].hitag & 255) == hit &&
+        if (sprite[i].statnum < MAXSTATUS && (sprite[i].hitag & 255) == (hit & 255) &&
             (sprite[i].lotag & 0xff00))
             fate_start_sequence(i);
 }
 
-/* player_motion.asm .check_use_input: neartag within 1024, tag search 3. */
+/* player_activation_motion.c: neartag within 1024, tag search 3. Direct
+ * sector activation is allowed only when the hitag low byte is zero. */
 static void fate_use(void)
 {
     short ns = -1, nw = -1, nsp = -1;
@@ -1270,7 +1707,10 @@ static void fate_use(void)
     neartag(f_x, f_y, f_z, f_sect, f_ang, &ns, &nw, &nsp, &nd, 1024, 3);
     if (ns == -1 && (sector[f_sect].lotag | (sector[f_sect].hitag & 255)))
         ns = f_sect;
-    if (ns >= 0 && (sector[ns].hitag & 255) == 0)
+    /* player_activation_motion.c activates the nearby sector directly only
+     * when the low byte of its hitag is zero. Tagged crushers are triggered
+     * by switch dispatch (dispatch_hit_event.c), not by direct Use. */
+    if (ns >= 0 && ns < numsectors && (sector[ns].hitag & 255) == 0)
         fate_activate_sector(ns);
 
     if (nw >= 0 && wall[nw].lotag == 2)              /* wall switch */
@@ -1402,6 +1842,113 @@ static void fate_collect_input(void)
     f_in_turn = (signed char)fate_clamp(f_kb_turn, -0x70, 0x6f);
 }
 
+/* player_vertical_motion.c / player_z_motion.c: vertical physics at the
+ * original 40 Hz player cadence. The vertical timer and deferred impulse are
+ * separate from the 120 Hz game clock; the latter is compared with totalclock.
+ * Water sectors (lotag 4) use the recovered shallow-water target and current. */
+static long fate_abs_long_value(long value);
+
+static void fate_update_vertical_motion(long ceilz, long florz, long florhit,
+                                        int running, int jump, int crouch)
+{
+    long target = florz - 0x2400 + ((long)f_vertical_timer << 8);
+    long clock = totalclock;
+
+    if (sector[f_sect].lotag == 4 && (florhit & 0xc000L) != 0xc000L)
+    {
+        target -= 0x800;
+        if (f_z >= florz - 0xa00)
+        {
+            long x = f_x, y = f_y, z = f_z;
+            short sect = f_sect;
+            clipmove(&x, &y, &z, &sect, -0xc000L, -0xc000L,
+                     128, 1024, 1024, FATE_CLIP);
+            f_x = x; f_y = y; f_z = z;
+            if (sect >= 0 && sect < numsectors) f_sect = sect;
+
+            /* One cadence unit is three 120 Hz timer ticks. Fate adds 120
+             * and emits water.wav for each wrap. The demo package has no
+             * water.wav asset, so the timer is preserved but no fake effect
+             * ID is substituted here. */
+            if (f_vertical_water_timer >= 0)
+                f_vertical_water_timer = (short)(f_vertical_water_timer - FATE_TPS);
+            while (f_vertical_water_timer < 0)
+                f_vertical_water_timer = (short)(f_vertical_water_timer + 120);
+        }
+    }
+
+    if (target < ceilz + 0x1000)
+        target = (ceilz + florz) >> 1;
+
+    if (clock < f_vertical_until)
+    {
+        if (jump)
+        {
+            f_vz -= 0xc0;
+            if (running) f_vz -= 0xc0;
+        }
+        if (crouch)
+        {
+            f_vz += 0xc0;
+            if (running) f_vz += 0xc0;
+        }
+        f_vz -= (f_vz >> 2);
+        if (f_vz > 0) --f_vz;
+        else if (f_vz < 0) ++f_vz;
+    }
+    else
+    {
+        if (jump && florz - 0x2400 <= f_z)
+        {
+            target -= 0x2000;
+            if (running) target -= 0x2000;
+        }
+        if (crouch)
+        {
+            target += 0xc00;
+            if (running) target += 0xc00;
+        }
+        if (target > f_z) f_vz += 0x60;
+        else f_vz = ((target - f_z) * 3) >> 5;
+    }
+
+    /* player_z_motion.c: integrate exactly once; its recovered clamp is to
+     * the Build sector floor only. Do not add a second getzrange clamp here. */
+    f_z = (long)((unsigned long)f_z + (unsigned long)f_vz);
+    /* player_pose_motion.c applies the live getzrange limits after the
+     * player_z_motion integration: floor clearance first, then ceiling, then
+     * the packed sector floor as a final safety limit. */
+    if (f_z > florz - 0x400)
+    {
+        f_z = florz - 0x400;
+        f_vz = 0;
+    }
+    if (f_z < ceilz + 0x400)
+    {
+        f_z = ceilz + 0x400;
+        f_vz = 0;
+    }
+    if (f_z > sector[f_sect].floorz - 0x400)
+        f_z = sector[f_sect].floorz - 0x400;
+
+    /* Tail of player_z_motion.c: consume and decay any deferred hit vector.
+     * Actor integration will become the producer of these two fields. */
+    if (f_entry_hit_x != 0 || f_entry_hit_y != 0)
+    {
+        f_defer_mode_change = 1;
+        f_entry_hit_x -= (f_entry_hit_x >> 3);
+        f_entry_hit_y -= (f_entry_hit_y >> 3);
+        if (fate_abs_long_value(f_entry_hit_x) < 0x1000) f_entry_hit_x = 0;
+        if (fate_abs_long_value(f_entry_hit_y) < 0x1000) f_entry_hit_y = 0;
+        f_vertical_timer = 0;
+    }
+    else if (fate_abs_long_value(f_vz) < 0x14)
+    {
+        f_defer_mode_change = 0;
+        f_vertical_timer = 0;
+    }
+}
+
 /* ------------------------------------------------------------------------ */
 /*  Player motion  -- player_motion.asm (0x2b3ed), docs/GAMEPLAY.md          */
 /* ------------------------------------------------------------------------ */
@@ -1410,9 +1957,18 @@ static void fate_player_motion(void)
     long run = (f_input_word & 0x100) != 0;
     long scale = (f_always_run || run) ? 8 : 4;
     long xv = 0, yv = 0, ret;
-    long ceilz, ceilhit, florz, florhit, target;
+    long ceilz, ceilhit, florz, florhit;
 
-    if (f_in_fwd || f_in_str)
+    if (f_defer_mode_change)
+    {
+        /* player_z_motion.c: process the decaying actor-hit vector before
+         * ordinary keyboard motion, then continue through shared geometry. */
+        ret = clipmove(&f_x, &f_y, &f_z, &f_sect,
+                       f_entry_hit_x, f_entry_hit_y,
+                       128, 1024, 1024, FATE_CLIP);
+        f_force_attack_frame = (short)ret;
+    }
+    else if (f_in_fwd || f_in_str)
     {
         if (f_in_fwd)
         {
@@ -1457,44 +2013,29 @@ static void fate_player_motion(void)
     if ((f_input_word & 8) && f_horiz > 0)   f_horiz -= 4;
     if ((f_input_word & 4) && f_horiz < 200) f_horiz += 4;
 
-    /* vertical: standing eye target floor-9216; clamp near ceilings */
-    target = florz - 0x2400;
-    if (target < ceilz + 0x1000) target = (ceilz + florz) >> 1;
-
-    if ((f_input_word & 1) && florz - 0x2400 <= f_z)         /* jump   */
-    {
-        target -= 0x2000;
-        if (run) target -= 0x2000;
-    }
-    if (f_input_word & 2)                                     /* crouch */
-    {
-        target += 0xc00;
-        if (run) target += 0xc00;
-    }
-
-    if (target > f_z) f_vz += 96;
-    else              f_vz = ((target - f_z) * 3) >> 5;
-
-    f_z += f_vz;
-    if (f_z > sector[f_sect].floorz) f_z = sector[f_sect].floorz - 0x400;
-    if (florz - 0x400 < f_z)  { f_z = florz - 0x400;  f_vz = 0; }
-    if (ceilz + 0x400 > f_z)  { f_z = ceilz + 0x400;  f_vz = 0; }
-    if (sector[f_sect].floorz - 0x400 < f_z) f_z = sector[f_sect].floorz - 0x400;
+    /* Vertical target, jump/crouch impulse, deferred impulse damping, and
+     * shallow-water movement are ported separately from horizontal physics. */
+    fate_update_vertical_motion(ceilz, florz, florhit,
+                                (f_input_word & 0x100) != 0,
+                                (f_input_word & 1) != 0,
+                                (f_input_word & 2) != 0);
 }
 
 /* ------------------------------------------------------------------------ */
 /*  Board setup  -- board_setup.asm: tagged object initialization            */
 /* ------------------------------------------------------------------------ */
-static void fate_init_board_sprites(void)
+static void fate_init_board_sprites(int modified)
 {
     int i;
     for (i = 0; i < MAXSPRITES; i++)
     {
         f_sprmap[i] = -1;
         if (sprite[i].statnum >= MAXSTATUS) continue;
-        if ((sprite[i].lotag & 255) == 100)
+        if (!modified && (sprite[i].lotag & 255) == 100)
         {
-            /* centre movable objects, block + centred + hitscan-blocking */
+            /* board_loader.c performs this transform only on the original
+             * MAP. A MOD already contains the centred Z/cstat values; doing
+             * it again on a revisit sinks the movable object. */
             sprite[i].z -= (long)sprite[i].yrepeat * tilesizy[sprite[i].picnum] * 2;
             sprite[i].cstat |= 0x181;
         }
@@ -1596,6 +2137,138 @@ static void fate_draw_status_panel(void)
     if (f_icon_left)  fate_draw_icon(9, 4 + 2, 0x82a);
     if (f_icon_mid)   fate_draw_icon(26, 4 + 2, 0x829);
     if (f_icon_right) fate_draw_icon(42, 4 + 2, 0x82b);
+}
+
+/* Fate-RE inventory_panel_setup.c / inventory_panel_grid.c layout:
+ * panel tile 0x82d at (61,4); six columns begin at x=84 with 31-pixel
+ * spacing; six rows begin at y=31 with 32-pixel spacing. Cell/highlight/
+ * cursor tiles are the exact DOS tiles 0x190, 0x17c and 0x174. The input
+ * path retains DOS's mouse-drag model; keyboard arrows/Enter are added as a
+ * port accessibility fallback without changing the saved grid format. */
+static void fate_draw_inventory_panel(void)
+{
+    int row, col;
+    int clip_left = (60 * xdim) / 320;
+    int clip_top = (12 * ydim) / 200;
+    int clip_right = (253 * xdim) / 320;
+    int clip_bottom = (199 * ydim) / 200;
+    rotatesprite(61L << 16, 4L << 16, 65536, 0, 0x82d, 0, 0, 0x12,
+                 0, 0, xdim - 1, ydim - 1);
+    for (row = 0; row < 6; ++row)
+        for (col = 0; col < 6; ++col)
+        {
+            int x = 84 + col * 31;
+            int y = 31 + row * 32;
+            int selected = (f_inventory_cursor_x >= x && f_inventory_cursor_x < x + 31 &&
+                            f_inventory_cursor_y >= y && f_inventory_cursor_y < y + 32);
+            short cell_tile = selected ? 0x17c : 0x190;
+            rotatesprite((long)x << 16, (long)y << 16, 65536, 0, cell_tile, 0, 0, 2,
+                         clip_left, clip_top, clip_right, clip_bottom);
+            if (f_inventory_grid[row][col] > 0 && f_inventory_grid[row][col] < MAXTILES &&
+                tilesizx[f_inventory_grid[row][col]] > 0)
+                rotatesprite((long)x << 16, (long)y << 16, 65536, 0,
+                             f_inventory_grid[row][col], 0, 0, 2,
+                             clip_left, clip_top, clip_right, clip_bottom);
+        }
+    if (f_inventory_held_item > 0 && f_inventory_held_item < MAXTILES &&
+        tilesizx[f_inventory_held_item] > 0)
+        rotatesprite((long)f_inventory_cursor_x << 16,
+                     (long)f_inventory_cursor_y << 16, 65536, 0,
+                     f_inventory_held_item, 0, 0, 2,
+                     clip_left, clip_top, clip_right, clip_bottom);
+    rotatesprite((long)f_inventory_cursor_x << 16,
+                 (long)f_inventory_cursor_y << 16, 65536, 0,
+                 0x174, 0, 0, 2, clip_left, clip_top, clip_right, clip_bottom);
+}
+
+static void fate_inventory_click(void)
+{
+    int col, row;
+    short *cell;
+    if (f_inventory_cursor_x < 84 || f_inventory_cursor_x >= 84 + 6 * 31 ||
+        f_inventory_cursor_y < 31 || f_inventory_cursor_y >= 31 + 6 * 32)
+        return;
+    col = (f_inventory_cursor_x - 84) / 31;
+    row = (f_inventory_cursor_y - 31) / 32;
+    if (col < 0 || col >= 6 || row < 0 || row >= 6) return;
+    cell = &f_inventory_grid[row][col];
+    if (f_inventory_held_item == 0)
+    {
+        if (*cell == 0) return;
+        f_inventory_held_item = *cell;
+        *cell = 0;
+    }
+    else
+    {
+        short displaced = *cell;
+        *cell = f_inventory_held_item;
+        f_inventory_held_item = displaced;
+    }
+    fate_sound(13, 0, 0, 0);
+}
+
+static void fate_inventory_mouse_update(short dx, short dy, short buttons)
+{
+    long move_x, move_y, x, y;
+    /* Preserve sub-logical-pixel movement at 640x480 and other high modes. */
+    f_inventory_mouse_frac_x += xdim > 0 ? ((long)dx * 320L * 256L) / xdim : (long)dx * 256L;
+    f_inventory_mouse_frac_y += ydim > 0 ? ((long)dy * 200L * 256L) / ydim : (long)dy * 256L;
+    move_x = f_inventory_mouse_frac_x / 256L;
+    move_y = f_inventory_mouse_frac_y / 256L;
+    f_inventory_mouse_frac_x -= move_x * 256L;
+    f_inventory_mouse_frac_y -= move_y * 256L;
+    x = f_inventory_cursor_x + move_x;
+    y = f_inventory_cursor_y + move_y;
+    if (x < 60) { x = 60; f_inventory_mouse_frac_x = 0; }
+    if (x > 253) { x = 253; f_inventory_mouse_frac_x = 0; }
+    if (y < 12) { y = 12; f_inventory_mouse_frac_y = 0; }
+    if (y > 199) { y = 199; f_inventory_mouse_frac_y = 0; }
+    f_inventory_cursor_x = (short)x;
+    f_inventory_cursor_y = (short)y;
+    if ((buttons & 1) && !f_inventory_mouse_latched)
+        fate_inventory_click();
+    f_inventory_mouse_latched = (short)((buttons & 1) != 0);
+}
+
+static void fate_inventory_keyboard_update(void)
+{
+    if (KB_KeyPressed(sc_Escape))
+    {
+        KB_ClearKeyDown(sc_Escape);
+        f_inventory_open = 0;
+        f_inventory_mouse_latched = 0;
+        f_inventory_mouse_frac_x = f_inventory_mouse_frac_y = 0;
+        return;
+    }
+    if (KB_KeyPressed(sc_LeftArrow))
+    {
+        KB_ClearKeyDown(sc_LeftArrow);
+        f_inventory_cursor_x = (short)(f_inventory_cursor_x - 31);
+        if (f_inventory_cursor_x < 99) f_inventory_cursor_x = 99;
+    }
+    if (KB_KeyPressed(sc_RightArrow))
+    {
+        KB_ClearKeyDown(sc_RightArrow);
+        f_inventory_cursor_x = (short)(f_inventory_cursor_x + 31);
+        if (f_inventory_cursor_x > 239) f_inventory_cursor_x = 239;
+    }
+    if (KB_KeyPressed(sc_UpArrow))
+    {
+        KB_ClearKeyDown(sc_UpArrow);
+        f_inventory_cursor_y = (short)(f_inventory_cursor_y - 32);
+        if (f_inventory_cursor_y < 46) f_inventory_cursor_y = 46;
+    }
+    if (KB_KeyPressed(sc_DownArrow))
+    {
+        KB_ClearKeyDown(sc_DownArrow);
+        f_inventory_cursor_y = (short)(f_inventory_cursor_y + 32);
+        if (f_inventory_cursor_y > 191) f_inventory_cursor_y = 191;
+    }
+    if (KB_KeyPressed(sc_Space))
+    {
+        KB_ClearKeyDown(sc_Space);
+        fate_inventory_click();
+    }
 }
 
 /* Fate's recovered weapon_animation.c / level_animation_data.c tables.
@@ -1704,7 +2377,8 @@ static short fate_spawn_player_projectile(int type, long x, long y, long z,
 static void fate_projectile_impact(short projectile, short target)
 {
     if (target >= 0 && target < MAXSPRITES &&
-        sprite[target].statnum < MAXSTATUS)
+        sprite[target].statnum < MAXSTATUS &&
+        !fate_apply_projectile_hit(target, projectile))   /* actors: projectile_hit.c */
     {
         /* A target's own high lotag byte selects its Fate sequence. */
         if ((sprite[target].lotag & 0xff00) != 0)
@@ -1742,6 +2416,13 @@ static void fate_update_projectiles(void)
         oldy = sp->y;
         oldz = sp->z;
 
+        if (fate_actor_projectile_hits_player(n))
+        {
+            fate_projectile_unlink(i);
+            fate_projectile_impact(n, -1);
+            continue;
+        }
+
         /* projectile_update.c advances x/y by velocity*ticks*4096 and z by
          * velocity*ticks/4, then calls Fate's move_sprite_.  fate_movesprite
          * is the port's equivalent: importantly it uses FATE_CLIP/CLIPMASK0.
@@ -1777,6 +2458,449 @@ static void fate_update_projectiles(void)
     }
 }
 
+#include "fate_actor.inc"
+
+/* sprite_view.c: select Fate's five stored directions plus X-mirrored views.
+ * This is the directional-frame part of update_sprite_view(); Build handles
+ * visibility sorting and the current renderer's normal interpolation. */
+static int fate_is_directional_actor_tile(short tile)
+{
+    switch (tile)
+    {
+    case 2767: case 2762: case 2757: case 2752: case 2747: case 2742:
+    case 2737: case 2732: case 2727: case 2707: case 2677: case 2672:
+    case 2657: case 2652: case 2647: case 2642: case 2637: case 2632:
+    case 2627: case 2622: case 2617: case 2597: case 2567: case 2562:
+    case 2533: case 2528: case 2523: case 2518: case 2513: case 2493:
+    case 2488: case 2441: case 2411: case 2406: case 2391: case 2386:
+    case 2381: case 2376: case 2371: case 2366: case 2361: case 2356:
+    case 2351: case 2331: case 2301: case 2296: case 843: case 838:
+    case 833: case 785: case 766: case 165:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void fate_update_sprite_view(void)
+{
+    long i;
+    f_directional_view_count = 0;
+    f_directional_view_base = -1;
+    f_directional_view_selected = -1;
+    for (i = 0; i < spritesortcnt && i < MAXSPRITESONSCREEN; ++i)
+    {
+        spritetype *view = &tsprite[i];
+        short base = view->picnum;
+        int frames, angle, direction;
+        if (base < 0 || base >= MAXTILES || !fate_is_directional_actor_tile(base))
+            continue;
+        ++f_directional_view_count;
+        if (f_directional_view_base < 0) f_directional_view_base = base;
+        frames = (int)(picanm[base] & 63) + 1;
+        angle = getangle((long)((unsigned long)view->x - (unsigned long)f_x),
+                         (long)((unsigned long)view->y - (unsigned long)f_y));
+        direction = ((view->ang + 3200 - angle) & 2047) >> 8;
+        direction &= 7;
+        if (direction <= 4)
+        {
+            view->picnum = (short)(base + direction * frames);
+            view->cstat &= ~4;
+        }
+        else
+        {
+            view->picnum = (short)(base + frames * (8 - direction));
+            view->cstat |= 4;
+        }
+        if (f_directional_view_selected < 0)
+            f_directional_view_selected = view->picnum;
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Crushers -- init_crush_bank.c, activate_crush_sector.c, update_level_    */
+/* effects.c, check_crushed_player.c, check_crushed_sprites.c and            */
+/* flatten_sprite.c.  This is the original 64-byte entry state expressed as  */
+/* normal C fields; no DOS register-ABI dependencies are needed here.       */
+/* ------------------------------------------------------------------------ */
+#pragma pack(push, 1)
+typedef struct FateCrusher
+{
+    short sector_index;
+    long ceiling_z, floor_z, open_z, last_shade_z;
+    unsigned char visibility;
+    signed char shade, darkest_shade;
+    long active, direction, shade_interval, speed, acceleration;
+    long center_x, center_y, automatic, reopen, restart;
+    unsigned char reserved[3];
+} FateCrusher;
+#pragma pack(pop)
+
+typedef char FateCrusherSizeCheck[(sizeof(FateCrusher) == 64) ? 1 : -1];
+static FateCrusher f_crushers[16];
+static short f_crusher_count;
+/* The original keeps tagged crusher banks per board.  Persist the complete
+ * 64-byte runtime entries when leaving a board so active/restart/direction
+ * state is restored together with the saved .MOD geometry. */
+static unsigned char f_level_crusher_state_valid[26];
+static short f_level_crusher_count[26];
+static FateCrusher f_level_crushers[26][16];
+
+
+static int fate_crusher_slot(short sector_index)
+{
+    int i;
+    for (i = 0; i < f_crusher_count; ++i)
+        if (f_crushers[i].sector_index == sector_index) return i;
+    return -1;
+}
+
+static void fate_crusher_sound(const FateCrusher *crusher)
+{
+    long dx = (long)((unsigned long)crusher->center_x - (unsigned long)f_x);
+    long dy = (long)((unsigned long)crusher->center_y - (unsigned long)f_y);
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (dx + dy < 8674) fate_sound(4, crusher->center_x, crusher->center_y, 0);
+}
+
+static void fate_crusher_activate(int slot, int silent)
+{
+    FateCrusher *crusher;
+    short sec;
+    long closed_z, goal;
+    int animation;
+    if (slot < 0 || slot >= f_crusher_count) return;
+    crusher = &f_crushers[slot];
+    sec = crusher->sector_index;
+    closed_z = crusher->floor_z - 1024;
+    animation = fate_getanimgoal(&sector[sec].ceilingz);
+    if (animation >= 0)
+    {
+        if (f_animgoal[animation] == closed_z)
+            f_animgoal[animation] = crusher->open_z;
+        else
+            f_animgoal[animation] = closed_z;
+        f_animvel[animation] = 0;
+        crusher->active = 1;
+        if (!silent) fate_crusher_sound(crusher);
+        return;
+    }
+
+    goal = closed_z;
+    if (goal == crusher->ceiling_z)
+    {
+        goal = crusher->open_z;
+        crusher->direction = 1;
+    }
+    else
+        crusher->direction = 2;
+    animation = fate_setanim(&sector[sec].ceilingz, goal,
+                             crusher->speed, crusher->acceleration);
+    if (animation >= 0)
+    {
+        crusher->active = 1;
+        if (!silent) fate_crusher_sound(crusher);
+    }
+}
+
+static void fate_crusher_toggle_sector(short sector_index)
+{
+    int slot = fate_crusher_slot(sector_index);
+    if (slot >= 0) fate_crusher_activate(slot, 0);
+}
+
+static void fate_crusher_on_sector_entry(short sector_index)
+{
+    int slot = fate_crusher_slot(sector_index);
+    if (slot >= 0 && f_crushers[slot].automatic != 1)
+        fate_crusher_activate(slot, 0);
+}
+
+static void fate_init_crushers(void)
+{
+    short sec, w;
+    f_crusher_count = 0;
+    for (sec = 0; sec < numsectors; ++sec)
+    {
+        FateCrusher *c;
+        long n, sx, sy, shade, divisor;
+        int tag = sector[sec].lotag;
+        if (tag < 100 || tag > 114) continue;
+        if (f_crusher_count >= 16) break;
+        c = &f_crushers[f_crusher_count++];
+        memset(c, 0, sizeof(*c));
+        c->sector_index = sec;
+        c->ceiling_z = sector[sec].ceilingz;
+        c->open_z = sector[sec].ceilingz;
+        c->last_shade_z = sector[sec].ceilingz;
+        c->floor_z = sector[sec].floorz;
+        c->visibility = sector[sec].visibility;
+        shade = sector[sec].floorshade;
+        if (shade > 32) shade = 32;
+        if (shade < -32) shade = -32;
+        sector[sec].floorshade = (signed char)shade;
+        c->shade = c->darkest_shade = (signed char)shade;
+        divisor = 32 - shade;
+        if (divisor < 0) divisor = -divisor;
+        if (divisor == 0) divisor = 1;
+        c->shade_interval = (c->floor_z - c->ceiling_z) / divisor;
+        if (c->shade_interval < 1) c->shade_interval = 1;
+        switch (tag)
+        {
+        case 100: c->speed = c->acceleration = 1; break;
+        case 101: c->speed = c->acceleration = 4; break;
+        case 102: c->speed = c->acceleration = 12; break;
+        case 103: c->speed = c->acceleration = 32; break;
+        case 104: c->speed = c->acceleration = 128; break;
+        case 105: c->speed = c->acceleration = 1; c->automatic = c->reopen = 1; break;
+        case 106: c->speed = c->acceleration = 6; c->automatic = c->reopen = 1; break;
+        case 107: c->speed = c->acceleration = 32; c->automatic = c->reopen = 1; break;
+        case 108: c->speed = c->acceleration = 64; c->automatic = c->reopen = 1; break;
+        case 109: c->speed = c->acceleration = 160; c->automatic = c->reopen = 1; break;
+        case 110: c->speed = c->acceleration = 1; c->automatic = 1; break;
+        case 111: c->speed = c->acceleration = 6; c->automatic = 1; break;
+        case 112: c->speed = c->acceleration = 32; c->automatic = 1; break;
+        case 113: c->speed = c->acceleration = 64; c->automatic = 1; break;
+        case 114: c->speed = c->acceleration = 160; c->automatic = 1; break;
+        }
+        sx = sy = 0;
+        n = sector[sec].wallnum;
+        for (w = sector[sec].wallptr; w < sector[sec].wallptr + sector[sec].wallnum; ++w)
+        { sx += wall[w].x; sy += wall[w].y; }
+        if (n > 0) { sx /= n; sy /= n; }
+        c->center_x = sx; c->center_y = sy;
+    }
+    /* Restore per-board crusher bank state after reconstructing the static
+     * sector mapping.  Sector IDs are checked because maps may have different
+     * crusher counts/order; saved .MOD files retain the associated geometry. */
+    if (f_level >= 0 && f_level < 26 && f_level_crusher_state_valid[f_level])
+    {
+        int i, j, restored = 0;
+        for (i = 0; i < f_crusher_count; ++i)
+            for (j = 0; j < f_level_crusher_count[f_level]; ++j)
+                if (f_crushers[i].sector_index == f_level_crushers[f_level][j].sector_index)
+                {
+                    f_crushers[i] = f_level_crushers[f_level][j];
+                    ++restored;
+                    break;
+                }
+        (void)restored;
+    }
+    else
+    {
+        /* Fate's board setup automatically starts tags 105..109 only. */
+        int i;
+        for (i = 0; i < f_crusher_count; ++i)
+            if (f_crushers[i].automatic == 1 && f_crushers[i].reopen == 1)
+                fate_crusher_activate(i, 1);
+    }
+}
+
+static void fate_flatten_sprite(short slot)
+{
+    spritetype *sp = &sprite[slot];
+    sectortype *where;
+    long height, middle;
+    if (sp->sectnum < 0 || sp->sectnum >= numsectors) return;
+    where = &sector[sp->sectnum];
+    height = (long)tilesizy[sp->picnum] * sp->yrepeat * 2;
+    if (!(sp->cstat & 0x80))
+    {
+        if (sp->z != where->floorz)
+        {
+            middle = (where->floorz + where->ceilingz) >> 1;
+            sp->z = middle;
+            if (middle < where->floorz) sp->z = where->floorz;
+        }
+    }
+    else if (sp->z >= where->floorz - 3072)
+    {
+        middle = (where->floorz + where->ceilingz) >> 1;
+        sp->z = middle;
+        if (middle < where->floorz) sp->z = where->floorz - height;
+    }
+}
+
+static void fate_crush_sprite(short slot)
+{
+    spritetype *sp;
+    int actor;
+    if (slot < 0 || slot >= MAXSPRITES) return;
+    sp = &sprite[slot];
+    if (sp->statnum >= MAXSTATUS || sp->sectnum < 0 || sp->sectnum >= numsectors) return;
+    actor = f_sprmap[slot];
+    if (actor >= 0 && actor < FATE_ACTOR_SLOTS)
+    {
+        FateActor *A = &f_act[actor];
+        if (A->kind == 3) return;
+        A->health = 0;
+        sp->z = sector[sp->sectnum].floorz;
+        fate_actor_adjust_corpse_width(sp);
+        A->kind = 3;
+        sp->cstat = 0;
+        fate_start_sequence(slot);
+    }
+    else if ((sp->lotag & 0xff00) != 0)
+        fate_start_sequence(slot);
+    else
+        fate_flatten_sprite(slot);
+}
+
+static void fate_update_crushers(void)
+{
+    int i;
+    for (i = 0; i < f_crusher_count; ++i)
+    {
+        FateCrusher *c = &f_crushers[i];
+        short sec = c->sector_index;
+        long ceiling, delta;
+        int direction;
+        if (c->active != 1) continue;
+        ceiling = sector[sec].ceilingz;
+        c->ceiling_z = ceiling;
+        if (ceiling > c->open_z && ceiling != c->floor_z - 1024)
+        {
+            delta = ceiling - c->last_shade_z;
+            if (delta < 0) delta = -delta;
+            if (delta >= c->shade_interval)
+            {
+                if (c->last_shade_z > ceiling)
+                {
+                    if (c->shade > c->darkest_shade) --c->shade;
+                    if (c->shade < c->darkest_shade) c->shade = c->darkest_shade;
+                }
+                else
+                {
+                    if (c->shade < 32) ++c->shade;
+                    if (c->shade > 32) c->shade = 32;
+                }
+                sector[sec].floorshade = c->shade;
+                c->last_shade_z = ceiling;
+            }
+        }
+        direction = (int)c->direction;
+        if (direction == 2)
+        {
+            if (f_sect == sec && sector[sec].floorz - 0x4000 < sector[sec].ceilingz)
+            {
+                if (f_horiz > 100) f_horiz = 100;
+                f_horiz -= (c->speed >> 1) + 8;
+                if (f_horiz < 0) f_horiz = 0;
+                fate_adjust_status_value((short)(-((unsigned long)c->speed << 4)));
+            }
+            {
+                short spidx, next;
+                for (spidx = headspritesect[sec]; spidx >= 0; spidx = next)
+                {
+                    long height;
+                    next = nextspritesect[spidx];
+                    if (sprite[spidx].statnum >= MAXSTATUS) continue;
+                    if (sprite[spidx].picnum < 0 || sprite[spidx].picnum >= MAXTILES) continue;
+                    height = (long)tilesizy[sprite[spidx].picnum] * sprite[spidx].yrepeat;
+                    height *= 2;
+                    if (sector[sec].floorz - height < sector[sec].ceilingz)
+                        fate_crush_sprite(spidx);
+                }
+            }
+        }
+        if (fate_getanimgoal(&sector[sec].ceilingz) < 0)
+        {
+            c->active = 0;
+            if (direction == 2)
+            {
+                if (f_sect == sec && sector[sec].floorz - 0x4000 < sector[sec].ceilingz)
+                {
+                    if (f_horiz > 100) f_horiz = 100;
+                    f_horiz -= (c->speed >> 1) + 8;
+                    if (f_horiz < 0) f_horiz = 0;
+                    fate_adjust_status_value((short)(-((unsigned long)c->speed << 4)));
+                }
+                c->ceiling_z = c->floor_z - 1024;
+            }
+            c->direction = 0;
+            fate_crusher_sound(c);
+            if (c->automatic == 1 && c->reopen == 1)
+                c->restart = 1;
+            else if (c->automatic == 1 && c->reopen == 0 &&
+                     c->floor_z - 1024 == c->ceiling_z)
+                c->restart = 1;
+        }
+    }
+    /* The original performs a second pass for queued automatic restarts. */
+    for (i = 0; i < f_crusher_count; ++i)
+        if (f_crushers[i].restart == 1)
+        {
+            fate_crusher_activate(i, 0);
+            f_crushers[i].restart = 0;
+        }
+}
+
+static void fate_save_level_system_state(int level)
+{
+    int i;
+    if (level < 0 || level >= 26) return;
+    f_level_door_count[level] = f_door_count;
+    for (i = 1; i <= f_door_count && i <= FATE_MAXDOORS; ++i)
+    {
+        f_level_door_ids[level][i] = f_door_ids[i];
+        f_level_door_active[level][i] = f_door_active[i];
+        f_level_door_x[level][i] = f_door_x[i];
+        f_level_door_y[level][i] = f_door_y[i];
+    }
+    f_level_door_state_valid[level] = 1;
+
+    f_level_crusher_count[level] = f_crusher_count;
+    if (f_crusher_count > 0)
+        memcpy(f_level_crushers[level], f_crushers,
+               (size_t)f_crusher_count * sizeof(FateCrusher));
+    f_level_crusher_state_valid[level] = 1;
+}
+
+/* save_board_sprites.c's restore_addresses/restore_values are the original
+ * animation pointer/goal pairs (confirmed by Fate-RE's build probe). The DOS
+ * transition writes every active animated field to its goal before writing
+ * the .MOD map. This commits open/closed door and crusher geometry instead
+ * of saving a half-way frame and trying to replay stale animation pointers. */
+static void fate_finish_animations_for_level_save(long saved_values[FATE_MAXANIM],
+                                                  short *saved_count)
+{
+    int i;
+    *saved_count = f_animcnt;
+    for (i = 0; i < f_animcnt && i < FATE_MAXANIM; ++i)
+    {
+        saved_values[i] = *f_animptr[i];
+        *f_animptr[i] = f_animgoal[i];
+    }
+}
+
+static void fate_restore_animations_after_save_failure(
+    const long saved_values[FATE_MAXANIM], short saved_count)
+{
+    int i;
+    for (i = 0; i < saved_count && i < FATE_MAXANIM; ++i)
+        if (f_animptr[i]) *f_animptr[i] = saved_values[i];
+}
+
+static void fate_update_sector_triggers(void)
+{
+    short old_sector = f_previous_sector;
+    int changed;
+    if (f_sect < 0 || f_sect >= numsectors) return;
+    changed = (f_sect != old_sector);
+    if (sector[f_sect].lotag == 1)
+    {
+        fate_dispatch_hit((short)(sector[f_sect].hitag & 255));
+        sector[f_sect].lotag = 0;
+        sector[f_sect].hitag = (short)(sector[f_sect].hitag & 0xff00);
+    }
+    if (sector[f_sect].lotag == 2 && changed)
+        fate_dispatch_hit((short)(sector[f_sect].hitag & 255));
+    if (changed && sector[f_sect].lotag >= 100 && sector[f_sect].lotag <= 114)
+        fate_crusher_on_sector_entry(f_sect);
+    f_previous_sector = f_sect;
+}
+
 static void fate_fire_weapon(int projectile_type)
 {
     long x, y, z, vx, vy, vz, aim_x, aim_y;
@@ -1784,6 +2908,8 @@ static void fate_fire_weapon(int projectile_type)
     short hs = -1, hw = -1, hsp = -1, sect;
     short projectile;
     int immediate = 0;
+
+    f_player_action = 2;     /* gunfire alerts actors out to 4000 units [ASSUMED] */
 
     if (projectile_type == 0)
     {
@@ -2160,17 +3286,35 @@ static void fate_render(const char *mapname)
     char buf[82];
     (void)mapname;
     drawrooms(f_x, f_y, f_z, f_ang, f_horiz, f_sect);
+    fate_update_sprite_view();
     drawmasks();
     fate_draw_status_panel();
-    fate_weapon_update();
-    fate_draw_weapon();
+    if (f_inventory_open)
+        fate_draw_inventory_panel();
+    else
+    {
+        fate_weapon_update();
+        fate_draw_weapon();
+    }
     if (totalclock < f_msg_until && f_msg[0])
         printext256((xdim - (long)strlen(f_msg) * 8) >> 1, ydim - 24, 31, -1, f_msg, 0);
     if (f_overlay)
     {
-        sprintf(buf, "objs moving %d  seq %d  hook %d", (int)f_movecount,
-                (int)f_seqcount, (int)f_hook_done);
+        sprintf(buf, "LV %d  objs %d  seq %d  hook %d  rot %d %d>%d",
+                f_level, (int)f_movecount, (int)f_seqcount, (int)f_hook_done,
+                (int)f_directional_view_count, (int)f_directional_view_base,
+                (int)f_directional_view_selected);
         printext256(2, 16, 31, -1, buf, 0);
+        sprintf(buf, "TERM state %d slot %d %d>%d",
+                (int)f_terminal_diag_state, (int)f_terminal_diag_slot,
+                (int)f_terminal_diag_from, (int)f_terminal_diag_level);
+        printext256(2, 26, 31, -1, buf, 0);
+        sprintf(buf, "P %ld,%ld PAD %ld,%ld",
+                f_x, f_y, f_terminal_diag_x, f_terminal_diag_y);
+        printext256(2, 36, 31, -1, buf, 0);
+        sprintf(buf, "TO L%d %ld,%ld", (int)f_terminal_diag_level,
+                f_terminal_diag_dest_x, f_terminal_diag_dest_y);
+        printext256(2, 46, 31, -1, buf, 0);
     }
     nextpage();
 }
@@ -2348,10 +3492,56 @@ static int fate_menu(int ingame)
     }
 }
 
+/* run_difficulty_menu.c / difficulty_audio_control_menus.asm.
+ * Selection indices and damage divisors match Fate-RE: EASY=4, MEDIUM=2,
+ * HARD=1, PREVIOUS MENU=return to the main menu. */
+static int fate_difficulty_menu(void)
+{
+    static const char *items[4] = { "EASY", "MEDIUM", "HARD", "PREVIOUS MENU" };
+    static const unsigned char enabled[4] = { 1, 1, 1, 1 };
+    int selected = (f_difficulty_divisor == 4) ? 0 :
+                   (f_difficulty_divisor == 1) ? 2 : 1;
+    for (;;)
+    {
+        fate_menu_backdrop(0x820);
+        fate_draw_menu_centered(68, "DIFFICULTY", -1);
+        fate_menu_draw_list(items, enabled, 4, selected);
+        nextpage();
+        _handle_events();
+        sampletimer();
+        if (KB_KeyPressed(sc_UpArrow))
+        {
+            KB_ClearKeyDown(sc_UpArrow);
+            selected = (selected + 3) & 3;
+        }
+        else if (KB_KeyPressed(sc_DownArrow))
+        {
+            KB_ClearKeyDown(sc_DownArrow);
+            selected = (selected + 1) & 3;
+        }
+        else if (KB_KeyPressed(sc_Escape))
+        {
+            KB_ClearKeyDown(sc_Escape);
+            return 0;
+        }
+        else if (KB_KeyPressed(sc_Return) || KB_KeyPressed(sc_Space))
+        {
+            KB_ClearKeyDown(sc_Return);
+            KB_ClearKeyDown(sc_Space);
+            if (selected == 0) { f_difficulty_divisor = 4; return 1; }
+            if (selected == 1) { f_difficulty_divisor = 2; return 1; }
+            if (selected == 2) { f_difficulty_divisor = 1; return 1; }
+            return 0;
+        }
+        _idle();
+    }
+}
+
 /* ------------------------------------------------------------------------ */
-/*  Pickups -- Fate-RE sprite_interaction.c.  Direct status/weapon pickups   */
-/*  are ported.  Record-based 6x6 inventory items stay in-world because the  */
-/*  129-entry icon/type table and inventory UI are not yet integrated.       */
+/*  Pickups -- Fate-RE sprite_interaction.c. Direct status, weapon/ammo and  */
+/*  record-backed 6x6 inventory collection are ported. Basic mouse/keyboard */
+/*  storage, pickup, drop and swap are implemented; item recipes,           */
+/*  consumption and world-targeted use remain incomplete.                   */
 /* ------------------------------------------------------------------------ */
 static void fate_collect_pickups_in_sector(short sect)
 {
@@ -2375,11 +3565,40 @@ static void fate_collect_pickups_in_sector(short sect)
         dz = fate_abs_long_value((f_z >> 8) - dz);
         if (dz > 55) continue;
 
+        /* The low tag is recorded even for an unhandled tile or full grid. */
         tag = sprite[i].hitag & 255;
         if (tag >= 1 && tag <= 15) f_interaction_state[tag] = 1;
 
         switch (tile)
         {
+            /* Record-backed inventory items. Messages and sounds occur before
+             * the grid scan in the DOS routine; full inventory leaves sprite. */
+            case 647: case 655: case 663:
+                sound = 8; text_item = 20;
+                goto fate_store_inventory_item;
+            case 610:
+                sound = 10; text_item = 5;
+                goto fate_store_inventory_item;
+            case 442: case 458: case 474:
+                sound = 6; text_item = 21;
+                goto fate_store_inventory_item;
+            case 548:
+                sound = 10; text_item = 11;
+                goto fate_store_inventory_item;
+            case 268:
+            case 387: case 388:
+            case 394: case 395: case 396: case 397: case 398: case 399:
+            case 401: case 402:
+            case 440: case 490: case 511: case 527:
+            case 595: case 601: case 602: case 604: case 646:
+fate_store_inventory_item:
+                if (sound >= 0) fate_sound(sound, 0, 0, 0);
+                if (text_item >= 0) fate_select_item(text_item);
+                if (!fate_inventory_store_item(tile)) consumed = 0;
+                break;
+
+            case 590:
+                f_status_flag = 1; sound = 8; text_item = 7; break;
             case 507: case 672:
                 f_icon_left |= 1; sound = 6; text_item = 12; break;
             case 508: case 673:
@@ -2388,18 +3607,15 @@ static void fate_collect_pickups_in_sector(short sect)
                 f_icon_right |= 1; sound = 6; text_item = 14; break;
             case 603:
                 if (f_health_tenths >= 1000) { consumed = 0; break; }
-                f_health_tenths += 250;
-                if (f_health_tenths > 1000) f_health_tenths = 1000;
+                fate_heal_player(250);
                 sound = 9; text_item = 6; break;
             case 608:
                 if (f_health_tenths >= 1000) { consumed = 0; break; }
-                f_health_tenths += 250;
-                if (f_health_tenths > 1000) f_health_tenths = 1000;
+                fate_heal_player(250);
                 sound = 9; text_item = 10; break;
             case 638:
                 if (f_health_tenths >= 1000) { consumed = 0; break; }
-                f_health_tenths += 150;
-                if (f_health_tenths > 1000) f_health_tenths = 1000;
+                fate_heal_player(150);
                 sound = 9; text_item = 9; break;
             case 578:
                 f_armor_tenths += 500; sound = 6; text_item = 4; break;
@@ -2409,32 +3625,35 @@ static void fate_collect_pickups_in_sector(short sect)
                 f_effect_count++; sound = 8; text_item = 1; break;
             case 589:
                 f_effect_count += 5; sound = 8; text_item = 1; break;
-            case 590:
-                f_status_flag = 1; sound = 8; text_item = 7; break;
 
-            /* Ammo for weapon slots already unlocked by their acquisition item. */
+            /* Ammo pickups select an already-unlocked weapon only when its
+             * current stock is empty and its slot is ahead of the selection. */
             case 1209:
-                if (!f_weapon_stock[1] && f_selected_inventory_slot < 1 && f_item_enabled[1])
+                sound = 8; text_item = 0;
+                if (!f_weapon_stock[1] && f_selected_inventory_slot < 1 && f_item_enabled[1] == 1)
                     f_selected_inventory_slot = 1;
-                f_weapon_stock[1] += 30; sound = 8; text_item = 0; break;
+                f_weapon_stock[1] += 30; break;
             case 586:
-                if (!f_weapon_stock[2] && f_selected_inventory_slot < 2 && f_item_enabled[2])
+                sound = 8; text_item = 0;
+                if (!f_weapon_stock[2] && f_selected_inventory_slot < 2 && f_item_enabled[2] == 1)
                     f_selected_inventory_slot = 2;
-                f_weapon_stock[2] += 15; sound = 8; text_item = 0; break;
+                f_weapon_stock[2] += 15; break;
             case 587:
-                if (!f_weapon_stock[2] && f_selected_inventory_slot < 2 && f_item_enabled[2])
+                sound = 8; text_item = 0;
+                if (!f_weapon_stock[2] && f_selected_inventory_slot < 2 && f_item_enabled[2] == 1)
                     f_selected_inventory_slot = 2;
-                f_weapon_stock[2] += 50; sound = 8; text_item = 0; break;
+                f_weapon_stock[2] += 50; break;
             case 641:
-                if (!f_weapon_stock[3] && f_selected_inventory_slot < 3 && f_item_enabled[3])
+                sound = 8; text_item = 0;
+                if (!f_weapon_stock[3] && f_selected_inventory_slot < 3 && f_item_enabled[3] == 1)
                     f_selected_inventory_slot = 3;
-                f_weapon_stock[3] += 50; sound = 8; text_item = 0; break;
+                f_weapon_stock[3] += 50; break;
             case 642:
-                if (!f_weapon_stock[3] && f_selected_inventory_slot < 3 && f_item_enabled[3])
+                sound = 8; text_item = 0;
+                if (!f_weapon_stock[3] && f_selected_inventory_slot < 3 && f_item_enabled[3] == 1)
                     f_selected_inventory_slot = 3;
-                f_weapon_stock[3] += 150; sound = 8; text_item = 0; break;
+                f_weapon_stock[3] += 150; break;
 
-            /* Weapon acquisition also enables its inventory slot. */
             case 564:
                 if (!f_item_enabled[1] && f_selected_inventory_slot < 1) f_selected_inventory_slot = 1;
                 f_weapon_stock[1] += 5; f_item_enabled[1] = 1;
@@ -2449,15 +3668,17 @@ static void fate_collect_pickups_in_sector(short sect)
                 sound = 8; text_item = 3; break;
 
             default:
-                /* Original grid items need lookup_record_value() and the
-                 * inventory_grid[6][6] record insertion path; leave them intact. */
                 consumed = 0;
                 break;
         }
 
         if (!consumed) continue;
-        if (sound >= 0) fate_sound(sound, 0, 0, 0);
-        if (text_item >= 0) fate_select_item(text_item);
+        if (sound >= 0 && tile != 647 && tile != 655 && tile != 663 && tile != 610 &&
+            tile != 442 && tile != 458 && tile != 474 && tile != 548)
+            fate_sound(sound, 0, 0, 0);
+        if (text_item >= 0 && tile != 647 && tile != 655 && tile != 663 && tile != 610 &&
+            tile != 442 && tile != 458 && tile != 474 && tile != 548)
+            fate_select_item(text_item);
         fate_remove_sprite(i);
     }
 }
@@ -2486,9 +3707,9 @@ static int fate_check_teleport_terminals(void)
     short projectile;
     long dx, dy;
     long spawn_x, spawn_y, spawn_z;
-    short spawn_angle, spawn_sector;
-    char mapfile[100];
-    long map_handle;
+    short spawn_angle, spawn_sector, saved_anim_count;
+    long saved_anim_values[FATE_MAXANIM];
+    char mapfile[128], savefile[128];
     int old_level, new_level, sprite_index;
 
     if (f_level < 0 || f_level >= 26) return 0;
@@ -2500,6 +3721,14 @@ static int fate_check_teleport_terminals(void)
         dx = fate_abs_long_value((long)((unsigned long)terminal->x - (unsigned long)f_x));
         dy = fate_abs_long_value((long)((unsigned long)terminal->y - (unsigned long)f_y));
         if (dx >= 256 || dy >= 256) continue;
+        f_terminal_diag_state = 1;
+        f_terminal_diag_slot = (short)slot;
+        f_terminal_diag_from = (short)f_level;
+        f_terminal_diag_level = (short)terminal->level;
+        f_terminal_diag_x = terminal->x;
+        f_terminal_diag_y = terminal->y;
+        f_terminal_diag_dest_x = terminal->destination_x;
+        f_terminal_diag_dest_y = terminal->destination_y;
 
         /* The original removes every outstanding projectile before testing
          * moving/sequence blockers. Keep the two lists distinct in this port. */
@@ -2515,7 +3744,17 @@ static int fate_check_teleport_terminals(void)
         /* Fate-RE also checks float_sprite_count. NeuFate has no separate
          * float-sprite list yet, so the port can currently test moving and
          * active-sequence lists only. */
-        if (f_movecount + f_seqcount != 0) continue;
+        /* Match Fate-RE's transition gate: moving sprites and active
+         * sequences block travel. Active sector/wall animations are committed
+         * to their goals immediately before the .MOD snapshot, as the DOS
+         * save_board_sprites routine does. */
+        if (f_movecount + f_seqcount != 0)
+        {
+            sprintf(f_msg, "TERMINAL WAITING: MOVING %d / SEQUENCES %d",
+                    (int)f_movecount, (int)f_seqcount);
+            f_msg_until = totalclock + 15;
+            continue;
+        }
 
         new_level = terminal->level;
         if (new_level == f_level)
@@ -2524,6 +3763,7 @@ static int fate_check_teleport_terminals(void)
              * whose body is not recovered as C yet. Do not invent its effect. */
             if (f_level == 5 && slot == 1 && !f_terminal_special_message_shown)
             {
+                f_terminal_diag_state = 5;
                 strncpy(f_msg, "SPECIAL TERMINAL EFFECT NOT PORTED", sizeof(f_msg)-1);
                 f_msg[sizeof(f_msg)-1] = 0;
                 f_msg_until = totalclock + 360;
@@ -2534,24 +3774,53 @@ static int fate_check_teleport_terminals(void)
         if (new_level < 0 || new_level >= 26) continue;
 
         old_level = f_level;
-        strcpy(mapfile, fate_levels[new_level]);
-        strcat(mapfile, ".map");
         spawn_x = spawn_y = spawn_z = 0;
         spawn_angle = spawn_sector = 0;
-        map_handle = kopen4load(mapfile, 0);
-        if (map_handle == -1)
+        if (!fate_level_map_filename(new_level, f_level_modified[new_level] != 0,
+                                     1, mapfile, sizeof(mapfile)))
         {
-            /* The supplied demo archive omits several full-game boards. A
-             * missing destination must not discard the currently loaded map. */
-            strncpy(f_msg, "DESTINATION LEVEL IS NOT INCLUDED", sizeof(f_msg)-1);
+            /* A previously visited board must resolve to its .MOD snapshot;
+             * silently falling back to the original .MAP would resurrect
+             * doors, pickups and enemies. */
+            f_terminal_diag_state = 2;
+            if (f_level_modified[new_level])
+                strncpy(f_msg, "SAVED LEVEL FILE IS MISSING", sizeof(f_msg)-1);
+            else
+                strncpy(f_msg, "DESTINATION LEVEL IS NOT INCLUDED", sizeof(f_msg)-1);
             f_msg[sizeof(f_msg)-1] = 0;
             f_msg_until = totalclock + 360;
             return 0;
         }
-        kclose(map_handle);
+        /* Preflight completed before modifying the current board. */
 
-        /* initialize_destination() clears the old board's per-sprite tags
-         * before loading so freed sprite slots cannot retain stale state. */
+        /* Match save_level_and_load_board(): actor sprites are held in the
+         * per-level actor state, while the Build map writer serializes all
+         * remaining world sprites plus sector and wall geometry. */
+        f_level_icons[old_level][0] = (unsigned char)(f_icon_left != 0);
+        f_level_icons[old_level][1] = (unsigned char)(f_icon_mid != 0);
+        f_level_icons[old_level][2] = (unsigned char)(f_icon_right != 0);
+        fate_save_level_system_state(old_level);
+        fate_finish_animations_for_level_save(saved_anim_values, &saved_anim_count);
+        fate_actor_save_board(old_level);
+        if (!fate_level_map_filename(old_level, 1, 0, savefile, sizeof(savefile)) ||
+            saveboard(savefile, &f_x, &f_y, &f_z, &f_ang, &f_sect) < 0)
+        {
+            /* Keep the current board playable if the snapshot cannot be
+             * written: restore in-flight geometry and the actor sprites. */
+            fate_restore_animations_after_save_failure(saved_anim_values, saved_anim_count);
+            fate_actor_load_board(old_level);
+            f_terminal_diag_state = 3;
+            strncpy(f_msg, "COULD NOT SAVE CURRENT LEVEL", sizeof(f_msg)-1);
+            f_msg[sizeof(f_msg)-1] = 0;
+            f_msg_until = totalclock + 360;
+            return 0;
+        }
+        f_level_modified[old_level] = 1;
+        /* The just-written MOD has completed animation geometry. Its live
+         * animation table must not retain pointers into the outgoing board. */
+        f_animcnt = 0;
+
+        /* initialize_destination clears stale sprite tags before loading. */
         for (sprite_index = 0; sprite_index < MAXSPRITES; ++sprite_index)
         {
             sprite[sprite_index].lotag = 0;
@@ -2561,8 +3830,19 @@ static int fate_check_teleport_terminals(void)
         if (loadboard(mapfile, &spawn_x, &spawn_y, &spawn_z,
                       &spawn_angle, &spawn_sector) < 0)
         {
-            /* A preflight open should make this exceptional. Do not select the
-             * destination index unless loadboard actually completes. */
+            /* The destination disappeared between preflight and load.  Reload
+             * the board we just saved, then rehydrate its actors. */
+            if (fate_level_map_filename(old_level, 1, 1, savefile, sizeof(savefile)) &&
+                loadboard(savefile, &f_x, &f_y, &f_z, &f_ang, &f_sect) >= 0)
+            {
+                randomseed = 17L;
+                fate_init_board_sprites(1);
+                fate_register_doors();
+                fate_actor_load_board(old_level);
+                fate_init_crushers();
+                updatesector(f_x, f_y, &f_sect);
+            }
+            f_terminal_diag_state = 3;
             strncpy(f_msg, "COULD NOT LOAD DESTINATION LEVEL", sizeof(f_msg)-1);
             f_msg[sizeof(f_msg)-1] = 0;
             f_msg_until = totalclock + 360;
@@ -2601,16 +3881,21 @@ static int fate_check_teleport_terminals(void)
         }
         f_z = sector[f_sect].floorz - 8192;
         f_vz = 0;
+        f_vertical_timer = 0;
+        f_vertical_until = 0;
+        f_defer_mode_change = f_force_attack_frame = 0;
+        f_entry_hit_x = f_entry_hit_y = 0;
 
-        /* Persist keys per board, but keep health, armor, weapon stocks and
-         * unlocked weapons across the transition, as the original does. */
-        f_level_icons[old_level][0] = (unsigned char)(f_icon_left != 0);
-        f_level_icons[old_level][1] = (unsigned char)(f_icon_mid != 0);
-        f_level_icons[old_level][2] = (unsigned char)(f_icon_right != 0);
+        /* Keep health, armor, weapon stocks and unlocked weapons across the
+         * transition, as Fate-RE's gameplay_update.c does. */
         f_icon_left = f_level_icons[new_level][0];
         f_icon_mid = f_level_icons[new_level][1];
         f_icon_right = f_level_icons[new_level][2];
         f_level = new_level;
+        f_terminal_diag_state = 4;
+        f_terminal_diag_level = f_level;
+        sprintf(f_msg, "ENTERED %s", fate_levels[f_level]);
+        f_msg_until = totalclock + 180;
 
         /* Rebuild all board-owned lists and registrations; inventory/status
          * state is intentionally not reset. */
@@ -2618,8 +3903,12 @@ static int fate_check_teleport_terminals(void)
         f_seqcount = 0;
         f_eventcount = 0;
         f_projectile_count = 0;
-        fate_init_board_sprites();
+        randomseed = 17L;
+        fate_init_board_sprites(f_level_modified[f_level] != 0);
         fate_register_doors();
+        fate_actor_load_board(f_level);
+        fate_init_crushers();
+        f_previous_sector = f_sect;
         f_hook_guard = f_hook_done = 0;
         f_hook_prev = 0;
 
@@ -2653,32 +3942,60 @@ static int fate_check_teleport_terminals(void)
 
 static void fate_tick(void)
 {
+    /* FATE.EXE's gameplay HUD toggles cursor_mode with scan code 0x1c
+     * (Enter). The panel is modal for the single-player port. */
+    if (KB_KeyPressed(sc_Return))
+    {
+        KB_ClearKeyDown(sc_Return);
+        f_inventory_open = (short)!f_inventory_open;
+        f_inventory_mouse_latched = 0;
+        f_inventory_mouse_frac_x = f_inventory_mouse_frac_y = 0;
+        f_mouse_dx = 0;
+    }
+    if (f_inventory_open)
+    {
+        fate_inventory_keyboard_update();
+        return;
+    }
+    if (f_player_dead) return;
     fate_collect_input();
     fate_player_motion();
+    fate_update_sector_triggers();
     if (fate_check_teleport_terminals()) return;
     fate_collect_pickups();
     fate_weapon_collect_input();
     fate_update_weapon_bob();
     fate_move_sprites();
     fate_update_projectiles();
+    fate_actor_update();
     if (KB_KeyPressed(sc_Space))     /* default key_action_10: OPEN/CLOSE */
     { if (!f_use_held) { f_use_held = 1; fate_use(); } }
     else f_use_held = 0;
     fate_update_doors();
     fate_doanimations();
+    fate_update_crushers();
     fate_start_hook();
     f_eventcount = 0;                  /* events live for one update [ASSUMED] */
+}
+
+static void fate_draw_game_over(void)
+{
+    fate_menu_backdrop(0x832);
+    fate_draw_menu_centered(100, "FATE GAME OVER.", -1);
+    fate_draw_menu_centered(132, "PLAYER STATUS DEPLETED", 8);
+    fate_draw_menu_centered(156, "PRESS ENTER OR ESC TO EXIT", 8);
+    nextpage();
 }
 
 static void fate_usage(void)
 {
     puts("FATE (13Duke port) usage:  13duke [map]");
     puts("  maps: nukeland v15 security alter power power2 basment start tst08..tst24 doors");
-    puts("  default map: start");
+    puts("  default map: start; -menu forces intro/main menu/difficulty screen");
     puts("  keys: Up/Down move, Left/Right turn, RightAlt+Left/Right strafe,");
     puts("        comma/period strafe, LeftShift run, R run lock, A jump, Z crouch,");
     puts("        PgUp/PgDn look, Home centre view, Ctrl/LeftAlt primary/secondary attack,");
-    puts("        1 fists, 2-4 select unlocked weapons, Space open/close, F1 overlay,");
+    puts("        1 fists, 2-4 select unlocked weapons, Space open/close, F1 overlay, F8 god mode,");
     puts("        Esc menu (Esc again resumes)");
 }
 
@@ -2688,7 +4005,7 @@ int fate_main(int argc, char **argv)
     long px = 0, py = 0, pz = 0;
     short pang = 0, psect = 0;
     long lastmove, lastanim;
-    int i, quit = 0;
+    int i, quit = 0, force_menu = 0;
 
     selection[0] = 0;
     for (i = 1; i < argc; i++)
@@ -2698,6 +4015,8 @@ int fate_main(int argc, char **argv)
             if (!fate_stricmp(argv[i] + 1, "help") || argv[i][1] == '?' ||
                 argv[i][1] == 'h' || argv[i][1] == 'H')
             { fate_usage(); return 0; }
+            if (!fate_stricmp(argv[i] + 1, "menu"))
+            { force_menu = 1; continue; }
             continue;
         }
         if (!selection[0]) { strncpy(selection, argv[i], 79); selection[79] = 0; }
@@ -2774,18 +4093,24 @@ int fate_main(int argc, char **argv)
 
     /* No map argument: run the recovered Fate presentation cards and the
      * first-pass menu before entering the default START board. */
-    if (argc <= 1)
+    if (argc <= 1 || force_menu)
     {
+        int menu_result;
         fate_show_intro();
-        if (!fate_menu(0))
+        for (;;)
         {
-            fate_text_shutdown();
-            fate_audio_shutdown();
-            uninittimer();
-            KB_Shutdown();
-            uninitengine();
-            uninitgroupfile();
-            return 0;
+            menu_result = fate_menu(0);
+            if (!menu_result)
+            {
+                fate_text_shutdown();
+                fate_audio_shutdown();
+                uninittimer();
+                KB_Shutdown();
+                uninitengine();
+                uninitgroupfile();
+                return 0;
+            }
+            if (fate_difficulty_menu()) break;
         }
         strcpy(selection, "start");
         if (fate_select_map(selection, mapfile) < 0)
@@ -2804,6 +4129,11 @@ int fate_main(int argc, char **argv)
     for (i = 0; i < MAXSPRITES; i++)
         sprite[i].hitag = sprite[i].lotag = sprite[i].extra = 0;
 
+    {
+        char resolved_map[100];
+        if (fate_resolve_map_file(mapfile, resolved_map, sizeof(resolved_map)))
+            strcpy(mapfile, resolved_map);
+    }
     if (loadboard(mapfile, &px, &py, &pz, &pang, &psect) < 0)
     {
         fate_text_shutdown();
@@ -2819,8 +4149,14 @@ int fate_main(int argc, char **argv)
     f_z = sector[f_sect].floorz - 8192;              /* 0x26bc7 */
     f_horiz = 100;
     f_vz = 0;
+    f_vertical_timer = 0;
+    f_vertical_water_timer = 0;
+    f_vertical_until = 0;
+    f_defer_mode_change = f_force_attack_frame = 0;
+    f_entry_hit_x = f_entry_hit_y = 0;
     f_movecount = f_seqcount = f_eventcount = 0;
     f_projectile_count = 0;
+    memset(f_level_modified, 0, sizeof(f_level_modified));
     f_level_changed = 0;
     /* Exact initialized DATA bytes at DS:0x12d84: angle=1024, scale=1,
      * limit=64, idle=1. These values matter even before the first move. */
@@ -2830,10 +4166,18 @@ int fate_main(int argc, char **argv)
     f_wpn_idle = 1;
     f_hook_guard = f_hook_done = 0; f_hook_prev = 0;
     f_icon_left = f_icon_mid = f_icon_right = 0; f_use_held = 0;
-    fate_init_board_sprites();
+    f_inventory_open = 0; f_inventory_held_item = 0;
+    f_inventory_cursor_x = 99; f_inventory_cursor_y = 46;
+    f_inventory_mouse_latched = 0;
+    f_inventory_mouse_frac_x = f_inventory_mouse_frac_y = 0;
+    randomseed = 17L;
+    fate_init_board_sprites(0);
     fate_register_doors();
+    fate_actor_load_board(f_level);
+    fate_init_crushers();
     updatesector(f_x, f_y, &f_sect);
     if (f_sect < 0) f_sect = psect;
+    f_previous_sector = f_sect;
 
     lastmove = lastanim = totalclock;
     while (!quit)
@@ -2841,9 +4185,28 @@ int fate_main(int argc, char **argv)
         short mx = 0, my = 0, mb = 0;
         _handle_events();
         sampletimer(); /* Advance totalclock; Fate updates are clock-driven. */
-        if (KB_KeyPressed(sc_Escape))                /* ESC: menu, ESC again resumes */
+        if (f_player_dead)
+        {
+            fate_draw_game_over();
+            if (KB_KeyPressed(sc_Return) || KB_KeyPressed(sc_Space) || KB_KeyPressed(sc_Escape))
+            {
+                KB_ClearKeyDown(sc_Return); KB_ClearKeyDown(sc_Space); KB_ClearKeyDown(sc_Escape);
+                quit = 1;
+            }
+            _idle();
+            continue;
+        }
+        if (KB_KeyPressed(sc_Escape))                /* inventory closes before game menu */
         {
             KB_ClearKeyDown(sc_Escape);
+            if (f_inventory_open)
+            {
+                f_inventory_open = 0;
+                f_inventory_mouse_latched = 0;
+                f_inventory_mouse_frac_x = f_inventory_mouse_frac_y = 0;
+                lastmove = lastanim = totalclock;
+                continue;
+            }
             if (fate_menu(1) == 0) break;            /* QUIT confirmed */
             lastmove = lastanim = totalclock;        /* do not replay paused time */
             f_wpn_tick = totalclock;
@@ -2855,14 +4218,27 @@ int fate_main(int argc, char **argv)
             continue;
         }
         if (KB_KeyPressed(sc_F1)) { KB_ClearKeyDown(sc_F1); f_overlay ^= 1; }
+        if (KB_KeyPressed(sc_F8))
+        {
+            KB_ClearKeyDown(sc_F8);
+            fate_toggle_god_mode();
+        }
 
         getmousevalues(&mx, &my, &mb);
-        f_mouse_dx += mx;
+        if (f_inventory_open)
+            fate_inventory_mouse_update(mx, my, mb);
+        else
+            f_mouse_dx += mx;
 
         while (totalclock - lastmove >= 3)          /* 40 Hz movement clock */
         {
             lastmove += 3;
             fate_tick();
+            if (f_player_dead)
+            {
+                lastmove = lastanim = totalclock;
+                break;
+            }
             if (f_level_changed)
             {
                 strcpy(selection, fate_levels[f_level]);
