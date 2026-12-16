@@ -488,6 +488,8 @@ static long  f_animcnt;
 static char  f_msg[82];
 static long  f_msg_until;
 static int   f_use_held;
+static short f_use_hold_wall = -1; /* player_use_motion.c: lotag-7 panel currently held */
+static short f_use_heal_timer;   /* player_use_motion.c: 120-tick healing cadence */
 
 static short f_movelist[FATE_MAXMOVING + 1];  static short f_movecount;
 static short f_projectile_list[513];          static short f_projectile_count;
@@ -497,6 +499,7 @@ static int  fate_apply_projectile_hit(short target, short projectile);
 static int  fate_actor_projectile_hits_player(short n);
 static int  fate_actor_near_position(long x, long y, int board);
 static void fate_init_crushers(void);
+static void fate_environment_load_board(void);
 static void fate_update_crushers(void);
 static void fate_crusher_toggle_sector(short sector_index);
 static void fate_crusher_on_sector_entry(short sector_index);
@@ -528,7 +531,11 @@ static const short f_hook_sectors[16] =
  * argument as (spritemask<<16)|wallmask, so a literal 0 would make every
  * sprite non-solid.  CLIPMASK0 is the equivalent of the old cliptype 0. */
 #define FATE_CLIP CLIPMASK0
-#define FATE_TPS 3                     /* ticks_per_step: 3 timer ticks/move */
+/* NeuFate advances movement every 3 timer ticks. Fate-RE's corresponding
+ * ticks_per_step is the per-frame loop_updates count (game_loop.c), not a
+ * literal 3; retain the port's fixed cadence until the original queue timing
+ * is reconstructed rather than guessing at different debris gravity. */
+#define FATE_TPS 3
 
 /* ------------------------------------------------------------------------ */
 /*  Audio: SDL_mixer playback of the original "sounds" archive               */
@@ -1713,7 +1720,23 @@ static void fate_use(void)
     if (ns >= 0 && ns < numsectors && (sector[ns].hitag & 255) == 0)
         fate_activate_sector(ns);
 
-    if (nw >= 0 && wall[nw].lotag == 2)              /* wall switch */
+    /* player_use_motion.c: lotag 7 is a hold-to-use healing panel.  The
+     * visible face changes 90 -> 91 while the use key is held; the release
+     * path restores whichever wall plane carried the active tile. */
+    if (nw >= 0 && wall[nw].lotag == 7)
+    {
+        if (wall[nw].overpicnum == 90)
+        {
+            wall[nw].overpicnum = 91;
+            f_use_hold_wall = nw;
+        }
+        else if (wall[nw].picnum == 90)
+        {
+            wall[nw].picnum = 91;
+            f_use_hold_wall = nw;
+        }
+    }
+    else if (nw >= 0 && wall[nw].lotag == 2)         /* wall switch */
     {
         short pic = wall[nw].overpicnum;
         fate_dispatch_hit(wall[nw].hitag);
@@ -1726,7 +1749,39 @@ static void fate_use(void)
         fate_dispatch_hit(sprite[nsp].hitag & 255);
         if (pic == 0x568) sprite[nsp].picnum = 0x567;
         else if (pic == 0x567) sprite[nsp].picnum = 0x568;
+        else if (pic == 0x3aa)                         /* one-shot key switch */
+        {
+            fate_sound(0xa0, 0, 0, 0);
+            sprite[nsp].picnum = 0x3ab;
+            ((unsigned char *)&sprite[nsp].lotag)[0] = 0;
+            ((unsigned char *)&sprite[nsp].hitag)[0] = 0;
+        }
     }
+}
+
+/* player_use_motion.c: while a lotag-7 panel is held, status is restored by
+ * two tenths every 120 timer ticks.  The timer is intentionally retained
+ * between uses, as in the original per-player use_heal_timer word. */
+static void fate_update_use_hold(void)
+{
+    if (f_use_hold_wall < 0 || f_use_hold_wall >= numwalls) return;
+    f_use_heal_timer = (short)(f_use_heal_timer - FATE_TPS);
+    while (f_use_heal_timer < 0)
+    {
+        f_use_heal_timer = (short)(f_use_heal_timer + 120);
+        fate_heal_player(2);
+    }
+}
+
+static void fate_release_use_hold(void)
+{
+    short w = f_use_hold_wall;
+    if (w >= 0 && w < numwalls)
+    {
+        if (wall[w].overpicnum == 91) wall[w].overpicnum = 90;
+        else if (wall[w].picnum == 91) wall[w].picnum = 90;
+    }
+    f_use_hold_wall = -1;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2459,6 +2514,7 @@ static void fate_update_projectiles(void)
 }
 
 #include "fate_actor.inc"
+#include "fate_environment.inc"
 
 /* sprite_view.c: select Fate's five stored directions plus X-mirrored views.
  * This is the directional-frame part of update_sprite_view(); Build handles
@@ -2695,6 +2751,7 @@ static void fate_init_crushers(void)
             if (f_crushers[i].automatic == 1 && f_crushers[i].reopen == 1)
                 fate_crusher_activate(i, 1);
     }
+    fate_environment_load_board();
 }
 
 static void fate_flatten_sprite(short slot)
@@ -3071,22 +3128,26 @@ static void fate_weapon_collect_input(void)
     /* The DOS primary fist press is latched/consumed. Primary gun fire repeats
      * while held. Secondary attacks are edge-triggered and consume one press. */
     if (!primary) f_primary_latched = 0;
-    else if (f_wpn_requested_weapon == 0)
+    else if (f_wpn_state == 0)
     {
-        if (!f_primary_latched)
+        if (f_wpn_requested_weapon == 0)
         {
-            f_primary_latched = 1;
-            f_wpn_pending_action = 1;
+            if (!f_primary_latched)
+            {
+                f_primary_latched = 1;
+                f_wpn_pending_action = 1;
+            }
         }
+        else
+            f_wpn_pending_action = 1; /* guns repeat only when the animation is idle */
     }
-    else
-        f_wpn_pending_action = 1;
 
     if (!secondary) f_secondary_latched = 0;
     else if (!f_secondary_latched)
     {
         f_secondary_latched = 1;
-        f_wpn_pending_action = 2;  /* DOS secondary action is processed after primary */
+        if (f_wpn_state == 0)
+            f_wpn_pending_action = 2; /* consume the press; never queue it mid-animation */
     }
 }
 
@@ -3919,6 +3980,8 @@ static int fate_check_teleport_terminals(void)
         memset(f_turn_ring, 0, sizeof(f_turn_ring));
         f_mouse_dx = 0;
         f_use_held = 0;
+        f_use_hold_wall = -1;
+        f_use_heal_timer = 0;
         f_wpn_state = 0;
         f_wpn_pending_action = 0;
         f_primary_latched = f_secondary_latched = 0;
@@ -3958,6 +4021,7 @@ static void fate_tick(void)
         return;
     }
     if (f_player_dead) return;
+    fate_advance_clock_update();
     fate_collect_input();
     fate_player_motion();
     fate_update_sector_triggers();
@@ -3965,15 +4029,24 @@ static void fate_tick(void)
     fate_collect_pickups();
     fate_weapon_collect_input();
     fate_update_weapon_bob();
+    fate_update_proximity_sprites();
     fate_move_sprites();
     fate_update_projectiles();
     fate_actor_update();
     if (KB_KeyPressed(sc_Space))     /* default key_action_10: OPEN/CLOSE */
-    { if (!f_use_held) { f_use_held = 1; fate_use(); } }
-    else f_use_held = 0;
+    {
+        if (!f_use_held) { f_use_held = 1; fate_use(); }
+        if (f_use_hold_wall >= 0) fate_update_use_hold();
+    }
+    else
+    {
+        f_use_held = 0;
+        fate_release_use_hold();
+    }
     fate_update_doors();
     fate_doanimations();
     fate_update_crushers();
+    fate_update_panning();
     fate_start_hook();
     f_eventcount = 0;                  /* events live for one update [ASSUMED] */
 }

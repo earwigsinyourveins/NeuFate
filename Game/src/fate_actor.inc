@@ -1240,11 +1240,17 @@ static int fate_actor_near_position(long x, long y, int board)
     return 0;
 }
 
+/* gameplay_update.c sets advance_clock once per frame, before anything runs:
+ * true every 15 clock ticks.  The actor logic and the wall emitters share it. */
+static void fate_advance_clock_update(void)
+{
+    if (totalclock - f_adv_last >= 15) { f_adv_clock = 1; f_adv_last = totalclock; }
+    else f_adv_clock = 0;
+}
+
 static void fate_actor_update(void)
 {
     int a;
-    if (totalclock - f_adv_last >= 15) { f_adv_clock = 1; f_adv_last = totalclock; }
-    else f_adv_clock = 0;
     for (a = 0; a < f_act_count; a++)
         if (f_act[a].active && f_act[a].sprite >= 0)
             fate_actor_dispatch(a);

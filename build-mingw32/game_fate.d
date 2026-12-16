@@ -42,7 +42,7 @@ build-mingw32/game_fate.o: Game/src/fate.c Game/src/duke3d.h \
  deps/SDL-1.2.15/include/SDL/SDL_version.h \
  deps/SDL-1.2.15/include/SDL/begin_code.h \
  deps/SDL-1.2.15/include/SDL/close_code.h Game/src/fate_actor.inc \
- Game/src/fate_actor_data.inc
+ Game/src/fate_actor_data.inc Game/src/fate_environment.inc
 Game/src/duke3d.h:
 Engine/src/cache1d.h:
 Game/src/dukewin.h:
@@ -109,3 +109,4 @@ deps/SDL-1.2.15/include/SDL/begin_code.h:
 deps/SDL-1.2.15/include/SDL/close_code.h:
 Game/src/fate_actor.inc:
 Game/src/fate_actor_data.inc:
+Game/src/fate_environment.inc:

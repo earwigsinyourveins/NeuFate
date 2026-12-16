@@ -1,6 +1,6 @@
 /* Generated from Fate-RE src/fate/board_actor_configuration.c (clean preprocessor
  * branch), actor_initial_state.asm and FATE.EXE DS:0x229d (waypoint table).
- * 68 configured actors across boards 5, 6, 7, 10 and 24; do not edit by hand. */
+ * 73 configured actors across boards 1, 5, 6, 7, 10 and 24; do not edit by hand. */
 typedef struct
 {
     short slot;
@@ -13,6 +13,14 @@ typedef struct
 #define FATE_ACTOR_SLOTS 501
 static const FateActorDef fate_actor_defs[] =
 {
+    /* Board 1: the first-level static fire shooter and its neighboring actors.
+     * These five records were present in Fate-RE but omitted from NeuFate's
+     * previously generated 68-entry subset. */
+    {   1, 5, 1, 1, 2, 3, 16, 1000, 0x2e65, 0, 0, -0x3c00L, -0x1600L, 0, 0, 0, 0, {2562, 0, 2562, 2562, 2562, 0, 0} },
+    {   2, 2, 1, 1, 2, 0, 16, 1000, 0x1a65, 0, 0, -0x2600L, -0x1700L, 0, 0, 0, 0, {2672, 0, 2672, 2672, 2672, 0, 0} },
+    {   3, 2, 1, 1, 2, 0, 16, 1000, 0x1a65, 0, 0, 0x0300L, 0x6a00L, 0, 0, 0, 0, {2672, 0, 2672, 2672, 2672, 0, 0} },
+    {   4, 0, 1, 1, 2, 2, 16, 1000, 0x0565, 0, 0, -0x4100L, 0x0200L, 0, 0, 0, 0, {2406, 2406, 2296, 2296, 2296, 2406, 2406} },
+    {   5, 0, 1, 1, 2, 2, 16, 1000, 0x0565, 0, 0, -0x1e00L, -0x0100L, 0, 0, 0, 0, {2406, 2406, 2296, 2296, 2296, 2406, 2406} },
     { 104, 0, 5, 1, 0, 2, 16, 1000, 5888, 0, 0, 6912, -17024, 0, 0, 0, 0, {2296, 2406, 2296, 2296, 2296, 2406, 0} },
     { 105, 0, 5, 1, 0, 2, 16, 1000, 1280, 0, 0, 8000, -16384, 0, 0, 0, 0, {2296, 2406, 2296, 2296, 2296, 2406, 0} },
     { 106, 0, 5, 1, 0, 2, 16, 1000, 5888, 0, 0, 9408, -16192, 0, 0, 0, 0, {2296, 2406, 2296, 2296, 2296, 2406, 0} },
@@ -82,7 +90,7 @@ static const FateActorDef fate_actor_defs[] =
     { 211, 4, 10, 2, 4, 1, 8, 1000, 18021, 0, 0, -16512, 45056, -16512, 45056, -16512, 40192, {2488, 2488, 2488, 2488, 2488, 2488, 0} },
     { 212, 5, 10, 1, 4, 3, 16, 1000, 11877, 0, 0, -9344, 36096, -9344, 36096, -1280, 36096, {2562, 2562, 2562, 2562, 2562, 2562, 2562} },
 };
-#define FATE_NUM_ACTOR_DEFS 68
+#define FATE_NUM_ACTOR_DEFS 73
 
 /* actor_initial_state.asm sprite_templates (cstat 0x181, owner -1, angle 0x320) */
 static const struct { signed char shade, clipdist, xrepeat, yrepeat; short picnum; } fate_actor_templates[6] =
