@@ -93,7 +93,11 @@ static void fate_actor_sight_sound(FateActor *A)
 /* ------------------------------------------------------------------------ */
 /*  Locomotion: sprite_path_motion.c move_sprite_toward_target()             */
 /* ------------------------------------------------------------------------ */
-#define FATE_ACTOR_SCALE 4      /* [ASSUMED] move scale; the original takes it from the route */
+/* The move scale comes from the router (select_sprite_path_target takes it as a
+ * parameter) and is not recovered.  Earlier rounds paired an assumed 4 with a
+ * step multiplier of 3 (effective 12); the multiplier is really 1, so the scale
+ * is raised to 12 to keep the same on-screen actor speed. [ASSUMED] */
+#define FATE_ACTOR_SCALE 12
 
 static void fate_actor_step_toward(int a, long tx, long ty, unsigned char scale)
 {

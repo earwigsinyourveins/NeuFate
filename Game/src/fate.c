@@ -384,7 +384,26 @@ static long  f_entry_hit_x, f_entry_hit_y; /* DS entry_hit_x/y[0], decaying impu
  * inventory counts at DS:0x2277 = 1,1,0,...; selected weapon DS:0x2be2 = 0). */
 static long  f_health_tenths = 1000;   /* DS:0x6319c; initial 1000, heal cap 999 */
 static int   f_player_dead;
-static int   f_god_mode;             /* F8: toggles Fate invulnerability */
+/* F8 "god mode" in the original is an INVENTORY OVERRIDE (gameplay_update.c):
+ * it saves health, items 1..7, keys, grenades and the status flag, then every
+ * update refills health to 1000, enables weapons 1..3 with 250 of each ammo,
+ * gives all three keys, 50 grenades and sets the status flag; turning it off
+ * restores the saved values.  It does not block damage. */
+static short f_inventory_override, f_prev_override, f_override_request;
+static long  f_saved_health;
+static short f_saved_enabled[8], f_saved_stock[8], f_saved_alt[8];
+static short f_saved_icon_l, f_saved_icon_m, f_saved_icon_r;
+static short f_saved_effect, f_saved_status_flag;
+
+/* player_weapon_tail.c grenade charge: starts 0x100, +16 per frame while the
+ * throw key is held; release throws at min(charge >> 8, 4). */
+static unsigned short f_weapon_charge = 0x100;
+static short f_effect_speed = 1;
+static short f_throw_request;
+/* the player "sprite" velocity used when throwing (xvel/yvel = move >> 12) */
+static short f_pxvel, f_pyvel;
+static void fate_refresh_inventory(void);
+static void fate_throw_grenade(void);
 static long  f_armor_tenths  = 0;      /* DS:0x2263,  shown /10           */
 static short f_effect_count  = 0;      /* DS:0x225d  (top-left number)    */
 static short f_selected_weapon = 0;    /* DS:0x2be2: active weapon slot       */
@@ -531,11 +550,19 @@ static const short f_hook_sectors[16] =
  * argument as (spritemask<<16)|wallmask, so a literal 0 would make every
  * sprite non-solid.  CLIPMASK0 is the equivalent of the old cliptype 0. */
 #define FATE_CLIP CLIPMASK0
-/* NeuFate advances movement every 3 timer ticks. Fate-RE's corresponding
- * ticks_per_step is the per-frame loop_updates count (game_loop.c), not a
- * literal 3; retain the port's fixed cadence until the original queue timing
- * is reconstructed rather than guessing at different debris gravity. */
-#define FATE_TPS 3
+/* TIMING.  The original game steps at 40 Hz: faketimerhandler.c queues one
+ * input snapshot every 3 clock ticks, and game_loop.c counts the entries it
+ * consumes in a frame into `ticks_per_step` (DS:0x7a994, "loop_updates").  That
+ * is a STEP COUNT, normally 1 per 40 Hz update, and it multiplies the moving
+ * sprite physics, projectile movement, float sprites, the actor stepper and the
+ * melee/knockback code.  The port runs exactly one 40 Hz update per call, so
+ * FATE_TPS is 1.  (It used to be 3, which made debris, grenades, projectiles and
+ * actors three times too fast.)
+ * Some code uses a literal 3 instead and must not scale with the step count:
+ * doanimations (TICSPERFRAME) and the use-heal / water timers
+ * (`timer = timer - 3`); that constant is FATE_TICS. */
+#define FATE_TPS  1
+#define FATE_TICS 3
 
 /* ------------------------------------------------------------------------ */
 /*  Audio: SDL_mixer playback of the original "sounds" archive               */
@@ -1137,10 +1164,6 @@ static void fate_adjust_status_value(short delta)
         f_player_dead = 1;
         return;
     }
-    /* God mode suppresses incoming status damage at the shared status
-     * adjustment point. This covers actor attacks, projectiles, blasts and
-     * crusher damage while leaving pickups/healing and knockback untouched. */
-    if (delta < 0 && f_god_mode) return;
     if (f_difficulty_divisor < 1) f_difficulty_divisor = 1;
     scaled = (int)delta / (int)f_difficulty_divisor;
     if (f_armor_tenths > 0 && (short)scaled < 0)
@@ -1158,13 +1181,6 @@ static void fate_adjust_status_value(short delta)
         f_health_tenths = -1;
         f_player_dead = 1;
     }
-}
-
-static void fate_toggle_god_mode(void)
-{
-    f_god_mode = !f_god_mode;
-    strcpy(f_msg, f_god_mode ? "GOD MODE ON" : "GOD MODE OFF");
-    f_msg_until = totalclock + 360;
 }
 
 /* sprite_blast.c: a blast hurts the player inside a 1024-unit axis-aligned
@@ -1382,9 +1398,9 @@ static void fate_doanimations(void)                   /* advance_animation.c */
     {
         j = *f_animptr[i];
         if (j < f_animgoal[i])
-        { j += f_animvel[i] * FATE_TPS; if (j > f_animgoal[i]) j = f_animgoal[i]; }
+        { j += f_animvel[i] * FATE_TICS; if (j > f_animgoal[i]) j = f_animgoal[i]; }
         else
-        { j -= f_animvel[i] * FATE_TPS; if (j < f_animgoal[i]) j = f_animgoal[i]; }
+        { j -= f_animvel[i] * FATE_TICS; if (j < f_animgoal[i]) j = f_animgoal[i]; }
         f_animvel[i] += f_animacc[i];
         *f_animptr[i] = j;
         if (j == f_animgoal[i])
@@ -1476,6 +1492,76 @@ static void fate_select_item(int item)
     }
     f_msg_until = totalclock + 360;
 }
+
+/* sprite_interaction.c refresh_inventory(): pick the highest-numbered enabled
+ * weapon that still has primary or alternate ammo (fists if none).  This sets
+ * `selection`, which becomes the requested weapon, so it is the autoswitch. */
+static void fate_refresh_inventory(void)
+{
+    int slot;
+    for (slot = 7; slot >= 0; slot--)
+        if (f_item_enabled[slot] == 1 &&
+            (f_weapon_stock[slot] > 0 || f_weapon_alt_stock[slot] > 0))
+            break;
+    f_selected_inventory_slot = (slot < 0) ? 0 : slot;
+}
+
+/* gameplay_update.c, first thing each update: the F8 inventory override */
+static void fate_update_inventory_override(void)
+{
+    int slot;
+    if (f_override_request > 0)
+    {
+        f_override_request = 0;
+        f_inventory_override = (short)~f_inventory_override;
+        fate_select_item(f_inventory_override == 0 ? 0x13 : 0x12);   /* GOD MODE OFF / ON */
+    }
+    if (f_inventory_override != f_prev_override)
+    {
+        f_prev_override = f_inventory_override;
+        if (f_inventory_override != 0)
+        {
+            f_saved_health = f_health_tenths;
+            for (slot = 1; slot < 8; slot++)
+            {
+                f_saved_enabled[slot] = f_item_enabled[slot];
+                f_saved_stock[slot] = f_weapon_stock[slot];
+                f_saved_alt[slot] = f_weapon_alt_stock[slot];
+            }
+            f_saved_icon_l = f_icon_left; f_saved_icon_m = f_icon_mid; f_saved_icon_r = f_icon_right;
+            f_saved_effect = f_effect_count;
+            f_saved_status_flag = f_status_flag;
+        }
+        else
+        {
+            f_health_tenths = f_saved_health;
+            for (slot = 1; slot < 8; slot++)
+            {
+                f_item_enabled[slot] = f_saved_enabled[slot];
+                f_weapon_stock[slot] = f_saved_stock[slot];
+                f_weapon_alt_stock[slot] = f_saved_alt[slot];
+            }
+            fate_refresh_inventory();
+            f_icon_left = f_saved_icon_l; f_icon_mid = f_saved_icon_m; f_icon_right = f_saved_icon_r;
+            f_effect_count = f_saved_effect;
+            f_status_flag = f_saved_status_flag;
+        }
+    }
+    if (f_inventory_override != 0)
+    {
+        f_health_tenths = 1000;
+        for (slot = 1; slot <= 3; slot++)
+        {
+            f_item_enabled[slot] = 1;
+            f_weapon_stock[slot] = 250;
+            f_weapon_alt_stock[slot] = 250;
+        }
+        f_icon_left = f_icon_mid = f_icon_right = 1;
+        f_effect_count = 50;
+        f_status_flag = 1;
+    }
+}
+
 
 static void fate_door_ceiling(short sec, int idx, int split)
 {
@@ -1765,7 +1851,7 @@ static void fate_use(void)
 static void fate_update_use_hold(void)
 {
     if (f_use_hold_wall < 0 || f_use_hold_wall >= numwalls) return;
-    f_use_heal_timer = (short)(f_use_heal_timer - FATE_TPS);
+    f_use_heal_timer = (short)(f_use_heal_timer - FATE_TICS);
     while (f_use_heal_timer < 0)
     {
         f_use_heal_timer = (short)(f_use_heal_timer + 120);
@@ -1795,9 +1881,15 @@ static void fate_start_hook(void)
     if (!f_hook_guard)
         for (i = 0; i < 16; i++) sector[f_hook_sectors[i]].lotag = 0;
 
+    /* The original tests whether sector 150's sprite list is non-empty. The
+     * player is a sprite there, so standing on the plate counts; the port has
+     * no world sprite for the player, so count the player's sector as well. */
     cur = 0;
     if (numsectors > 150)
+    {
         for (i = headspritesect[150]; i >= 0; i = nextspritesect[i]) cur = 1;
+        if (f_sect == 150) cur = 1;
+    }
 
     if (f_hook_prev != cur)
     {
@@ -1926,7 +2018,7 @@ static void fate_update_vertical_motion(long ceilz, long florz, long florhit,
              * water.wav asset, so the timer is preserved but no fake effect
              * ID is substituted here. */
             if (f_vertical_water_timer >= 0)
-                f_vertical_water_timer = (short)(f_vertical_water_timer - FATE_TPS);
+                f_vertical_water_timer = (short)(f_vertical_water_timer - FATE_TICS);
             while (f_vertical_water_timer < 0)
                 f_vertical_water_timer = (short)(f_vertical_water_timer + 120);
         }
@@ -2014,6 +2106,7 @@ static void fate_player_motion(void)
     long xv = 0, yv = 0, ret;
     long ceilz, ceilhit, florz, florhit;
 
+    f_pxvel = f_pyvel = 0;           /* player sprite xvel/yvel: 0 unless moving cleanly */
     if (f_defer_mode_change)
     {
         /* player_z_motion.c: process the decaying actor-hit vector before
@@ -2039,6 +2132,7 @@ static void fate_player_motion(void)
         }
         /* radius 128, ceiling 3000, floor 5000 */
         ret = clipmove(&f_x, &f_y, &f_z, &f_sect, xv, yv, 128, 3000, 5000, FATE_CLIP);
+        if (!ret) { f_pxvel = (short)(xv >> 12); f_pyvel = (short)(yv >> 12); }
         if (ret && (ret & 0xffff) >= 0xc000)
             fate_move_listed_sprite((short)((ret & 0xffff) - 0xc000), xv, yv);
     }
@@ -2660,10 +2754,32 @@ static void fate_crusher_activate(int slot, int silent)
     }
 }
 
+/* trigger_tagged_crushers.c.  The original reaches the bank entry as
+ * `bank + slot * 64`, i.e. 8 bytes before the real entry, so its "mode" and
+ * "latch" fields are really the entry's `automatic` (offset 49) and `reopen`
+ * (offset 53).  A manual crusher simply activates.  An automatic crusher
+ * activates and sets reopen = 1 (keep cycling), but if reopen is already 1 the
+ * hit only clears it and returns, so the crusher finishes its stroke and then
+ * stays parked open.  Crushers tagged 105..109 start with reopen = 1, which is
+ * why a shoot-switch hit stops them and the next hit starts them again. */
 static void fate_crusher_toggle_sector(short sector_index)
 {
     int slot = fate_crusher_slot(sector_index);
-    if (slot >= 0) fate_crusher_activate(slot, 0);
+    FateCrusher *crusher;
+    if (slot < 0) return;                 /* original: report_game_error() */
+    crusher = &f_crushers[slot];
+    if (crusher->automatic != 1)
+    {
+        fate_crusher_activate(slot, 0);
+        return;
+    }
+    if (crusher->reopen == 1)
+    {
+        crusher->reopen = 0;
+        return;
+    }
+    fate_crusher_activate(slot, 0);
+    crusher->reopen = 1;
 }
 
 static void fate_crusher_on_sector_entry(short sector_index)
@@ -2789,8 +2905,10 @@ static void fate_crush_sprite(short slot)
     actor = f_sprmap[slot];
     if (actor >= 0 && actor < FATE_ACTOR_SLOTS)
     {
+        /* flatten_sprite.c crush_sprite(): no guard for an already-dead actor.
+         * A corpse under the crusher re-runs this on every stroke, and
+         * start_sequence() advances its lotag sequence stage each time. */
         FateActor *A = &f_act[actor];
-        if (A->kind == 3) return;
         A->health = 0;
         sp->z = sector[sp->sectnum].floorz;
         fate_actor_adjust_corpse_width(sp);
@@ -2802,6 +2920,25 @@ static void fate_crush_sprite(short slot)
         fate_start_sequence(slot);
     else
         fate_flatten_sprite(slot);
+}
+
+/* check_crushed_sprites.c: every sprite in the sector whose height
+ * (tile height * yrepeat * 2) no longer fits between floor and the moving
+ * ceiling is crushed (crush_sprite).  The player is not a world sprite here. */
+static void fate_check_crushed_sprites(short sec)
+{
+    short spidx, next;
+    for (spidx = headspritesect[sec]; spidx >= 0; spidx = next)
+    {
+        long height;
+        next = nextspritesect[spidx];
+        if (sprite[spidx].statnum >= MAXSTATUS) continue;
+        if (sprite[spidx].picnum < 0 || sprite[spidx].picnum >= MAXTILES) continue;
+        height = (long)tilesizy[sprite[spidx].picnum] * sprite[spidx].yrepeat;
+        height *= 2;
+        if (sector[sec].floorz - height < sector[sec].ceilingz)
+            fate_crush_sprite(spidx);
+    }
 }
 
 static void fate_update_crushers(void)
@@ -2846,20 +2983,7 @@ static void fate_update_crushers(void)
                 if (f_horiz < 0) f_horiz = 0;
                 fate_adjust_status_value((short)(-((unsigned long)c->speed << 4)));
             }
-            {
-                short spidx, next;
-                for (spidx = headspritesect[sec]; spidx >= 0; spidx = next)
-                {
-                    long height;
-                    next = nextspritesect[spidx];
-                    if (sprite[spidx].statnum >= MAXSTATUS) continue;
-                    if (sprite[spidx].picnum < 0 || sprite[spidx].picnum >= MAXTILES) continue;
-                    height = (long)tilesizy[sprite[spidx].picnum] * sprite[spidx].yrepeat;
-                    height *= 2;
-                    if (sector[sec].floorz - height < sector[sec].ceilingz)
-                        fate_crush_sprite(spidx);
-                }
-            }
+            fate_check_crushed_sprites(sec);
         }
         if (fate_getanimgoal(&sector[sec].ceilingz) < 0)
         {
@@ -2873,6 +2997,7 @@ static void fate_update_crushers(void)
                     if (f_horiz < 0) f_horiz = 0;
                     fate_adjust_status_value((short)(-((unsigned long)c->speed << 4)));
                 }
+                fate_check_crushed_sprites(sec);     /* update_level_effects.c: second call, at completion */
                 c->ceiling_z = c->floor_z - 1024;
             }
             c->direction = 0;
@@ -3052,12 +3177,6 @@ static void fate_weapon_trigger(int action)
         return;
     w = &fate_weapon_animations[f_selected_weapon];
 
-    /* player_weapon_tail.c: primary on slot 1 falls back to its alternate
-     * action when primary stock is empty. Other empty primary slots do not. */
-    if (action == 1 && f_selected_weapon == 1 &&
-        f_weapon_stock[1] <= 0 && f_weapon_alt_stock[1] > 0)
-        action = 2;
-
     if (action == 2)
     {
         if (!w->secondary_start) return;
@@ -3090,65 +3209,109 @@ static void fate_weapon_trigger(int action)
         fate_fire_weapon(f_wpn_projectile_type);
 }
 
-/* The original input_actions.c clears the number-key event even when the
- * requested slot is unavailable. Number keys are weapon selection, not
- * inventory-grid cursor movement: 1=fists, 2=slot 1, 3=slot 2, 4=slot 3. */
+/* spawn_counted_player_effect (0x109f9, disassembled from FATE.EXE): the
+ * grenade throw.  Needs a grenade in effect_count; spawns sprite template 36
+ * (tile 0x23e, an impact tile, so it explodes on first contact through the
+ * blast code) at the player's x/y, z + 4000, steps it ~256 units out to the
+ * side with movesprite, then launches it:
+ *   xvel = speed * (sin(ang+512) >> 3)      yvel = speed * (sin(ang) >> 3)
+ *   zvel = -1000
+ * and adds the player's own velocity (<< 3) to all three before listing it. */
+static void fate_throw_grenade(void)
+{
+    short n;
+    if (f_effect_count <= 0) return;
+    --f_effect_count;
+    n = fate_spawn_template(36, f_x, f_y, f_z + 4000, f_sect);
+    if (n < 0) return;
+    fate_movesprite(n, (long)sintable[(f_ang + 212) & 2047] * 256,
+                       (long)sintable[(f_ang - 300) & 2047] * 256, 0, 1024, 1024);
+    sprite[n].xvel = (short)(f_effect_speed * (sintable[(f_ang + 512) & 2047] >> 3));
+    sprite[n].yvel = (short)(f_effect_speed * (sintable[f_ang & 2047] >> 3));
+    sprite[n].zvel = -1000;
+    sprite[n].xvel = (short)(sprite[n].xvel + f_pxvel * 8);
+    sprite[n].yvel = (short)(sprite[n].yvel + f_pyvel * 8);
+    /* the player sprite's zvel is only ever zeroed, so nothing is added */
+    fate_add_listed(n);
+}
+
+/* player_weapon_tail.c + collect_input.c.  `selection` (here
+ * f_selected_inventory_slot) is both the key-selected slot and the requested
+ * weapon (buttons = selection << 13); refresh_inventory() rewrites it, which
+ * is the autoswitch, and pickups write it too.  Number keys are consumed even
+ * when the slot is unavailable.  Primary: fists act once per press (the key is
+ * consumed), guns repeat while held; slot 1 with empty primary stock uses its
+ * alternate action; a weapon with BOTH stocks at zero triggers
+ * refresh_inventory().  Secondary is one action per press.  The throw key
+ * charges +16 per frame from 0x100 and throws on release at min(charge>>8, 4). */
 static void fate_weapon_collect_input(void)
 {
-    int primary, secondary;
+    int primary, secondary, slot, action = 0;
 
-    if (KB_KeyPressed(sc_1))
-    {
-        KB_ClearKeyDown(sc_1);
-        f_wpn_requested_weapon = 0;
-    }
+    if (KB_KeyPressed(sc_1)) { KB_ClearKeyDown(sc_1); f_selected_inventory_slot = 0; }
     if (KB_KeyPressed(sc_2))
     {
         KB_ClearKeyDown(sc_2);
-        if (f_item_enabled[1] == 1)
-            f_wpn_requested_weapon = 1;
+        if (f_item_enabled[1] == 1) f_selected_inventory_slot = 1;
     }
     if (KB_KeyPressed(sc_3))
     {
         KB_ClearKeyDown(sc_3);
         if (f_item_enabled[2] == 1 &&
             (f_weapon_stock[2] > 0 || f_weapon_alt_stock[2] > 0))
-            f_wpn_requested_weapon = 2;
+            f_selected_inventory_slot = 2;
     }
     if (KB_KeyPressed(sc_4))
     {
         KB_ClearKeyDown(sc_4);
         if (f_item_enabled[3] == 1 && f_weapon_stock[3] > 0)
-            f_wpn_requested_weapon = 3;
+            f_selected_inventory_slot = 3;
     }
+    f_wpn_requested_weapon = (short)(f_selected_inventory_slot & 7);
 
+    slot = f_selected_weapon;
     primary = KB_KeyPressed(sc_LeftControl);
     secondary = KB_KeyPressed(sc_LeftAlt);
 
-    /* The DOS primary fist press is latched/consumed. Primary gun fire repeats
-     * while held. Secondary attacks are edge-triggered and consume one press. */
     if (!primary) f_primary_latched = 0;
-    else if (f_wpn_state == 0)
+    else if (slot != 0 || !f_primary_latched)
     {
-        if (f_wpn_requested_weapon == 0)
-        {
-            if (!f_primary_latched)
-            {
-                f_primary_latched = 1;
-                f_wpn_pending_action = 1;
-            }
-        }
+        if (slot == 0) f_primary_latched = 1;          /* fists consume the key */
+        if (slot == 1 && f_weapon_stock[1] <= 0) action = 2;
+        if (slot < 1) action = 1;
         else
-            f_wpn_pending_action = 1; /* guns repeat only when the animation is idle */
+        {
+            if (f_weapon_stock[slot] > 0) action = 1;
+            if (f_weapon_stock[slot] == 0 && f_weapon_alt_stock[slot] == 0)
+                fate_refresh_inventory();
+        }
     }
 
     if (!secondary) f_secondary_latched = 0;
     else if (!f_secondary_latched)
     {
-        f_secondary_latched = 1;
-        if (f_wpn_state == 0)
-            f_wpn_pending_action = 2; /* consume the press; never queue it mid-animation */
+        f_secondary_latched = 1;                       /* key consumed on read */
+        if (slot < 1) action = 2;
+        else
+        {
+            if (f_weapon_alt_stock[slot] > 0) action = 2;
+            if (f_weapon_stock[slot] == 0 && f_weapon_alt_stock[slot] == 0)
+                fate_refresh_inventory();
+        }
     }
+
+    if (KB_KeyPressed(sc_G))
+        f_weapon_charge = (unsigned short)(f_weapon_charge + 16);
+    else if (f_weapon_charge > 0x100)
+    {
+        f_effect_speed = (short)(f_weapon_charge >> 8);
+        if (f_effect_speed > 4) f_effect_speed = 4;
+        f_weapon_charge = 0x100;
+        action = 3;
+    }
+
+    if (action == 3) f_throw_request = 1;
+    else if (action != 0 && f_wpn_state == 0) f_wpn_pending_action = (short)action;
 }
 
 static void fate_weapon_update(void)
@@ -3986,6 +4149,8 @@ static int fate_check_teleport_terminals(void)
         f_wpn_pending_action = 0;
         f_primary_latched = f_secondary_latched = 0;
         f_wpn_requested_weapon = f_selected_weapon;
+        f_selected_inventory_slot = f_selected_weapon;
+        f_weapon_charge = 0x100;
         f_wpn_tick = totalclock;
         f_wpn_displayed_weapon = f_selected_weapon;
         if (f_selected_weapon > 0 && f_selected_weapon < 4)
@@ -4022,12 +4187,18 @@ static void fate_tick(void)
     }
     if (f_player_dead) return;
     fate_advance_clock_update();
+    fate_update_inventory_override();
     fate_collect_input();
     fate_player_motion();
     fate_update_sector_triggers();
     if (fate_check_teleport_terminals()) return;
     fate_collect_pickups();
     fate_weapon_collect_input();
+    if (f_throw_request)             /* game_loop.c: weapon_action == 3 -> grenade */
+    {
+        f_throw_request = 0;
+        fate_throw_grenade();
+    }
     fate_update_weapon_bob();
     fate_update_proximity_sprites();
     fate_move_sprites();
@@ -4068,7 +4239,7 @@ static void fate_usage(void)
     puts("  keys: Up/Down move, Left/Right turn, RightAlt+Left/Right strafe,");
     puts("        comma/period strafe, LeftShift run, R run lock, A jump, Z crouch,");
     puts("        PgUp/PgDn look, Home centre view, Ctrl/LeftAlt primary/secondary attack,");
-    puts("        1 fists, 2-4 select unlocked weapons, Space open/close, F1 overlay, F8 god mode,");
+    puts("        1 fists, 2-4 select unlocked weapons, Space open/close, F1 overlay, F8 god mode (inventory override), G hold+release = grenade,");
     puts("        Esc menu (Esc again resumes)");
 }
 
@@ -4294,7 +4465,7 @@ int fate_main(int argc, char **argv)
         if (KB_KeyPressed(sc_F8))
         {
             KB_ClearKeyDown(sc_F8);
-            fate_toggle_god_mode();
+            f_override_request = 1;          /* key_state[F8] -> inventory_override_request */
         }
 
         getmousevalues(&mx, &my, &mb);
